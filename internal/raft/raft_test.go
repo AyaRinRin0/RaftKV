@@ -44,7 +44,7 @@ func newTestCluster(t *testing.T, n int) *testcluster.Cluster {
 func waitForLeader(t *testing.T, c *testcluster.Cluster) string {
 	t.Helper()
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		leaders := make([]string, 0, 1)
 		for id, node := range c.Nodes {

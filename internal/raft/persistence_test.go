@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,37 @@ import (
 	"raftkv/internal/testcluster"
 	"raftkv/internal/transport"
 )
+
+// proposeOnLeader retries across a leadership change under file I/O load.
+func proposeOnLeader(t *testing.T, c *testcluster.Cluster, command []byte) int {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		leaders := make([]string, 0, 1)
+		for id, node := range c.Nodes {
+			if node.(*Node).Status().Role == "leader" {
+				leaders = append(leaders, id)
+			}
+		}
+		if len(leaders) > 1 {
+			t.Fatalf("multiple leaders: %v", leaders)
+		}
+		if len(leaders) == 1 {
+			index, _, err := c.Nodes[leaders[0]].(*Node).Propose(command)
+			if err == nil {
+				return index
+			}
+			var notLeader *NotLeaderError
+			if !errors.As(err, &notLeader) {
+				t.Fatalf("Propose: %v", err)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no leader accepted the proposal")
+	return 0
+}
 
 func testEntries() []transport.LogEntry {
 	return []transport.LogEntry{
@@ -317,9 +349,9 @@ func newFileNode(t *testing.T, id string, peers []string, net *transport.Network
 		Peers:              peers,
 		Transport:          net.Client(id),
 		Storage:            storage,
-		ElectionTimeoutMin: 40 * time.Millisecond,
-		ElectionTimeoutMax: 90 * time.Millisecond,
-		HeartbeatInterval:  10 * time.Millisecond,
+		ElectionTimeoutMin: 300 * time.Millisecond,
+		ElectionTimeoutMax: 600 * time.Millisecond,
+		HeartbeatInterval:  50 * time.Millisecond,
 		RandSeed:           seed,
 		Logger:             testLogger(),
 	})
@@ -355,19 +387,13 @@ func TestRestartedFollowerCatchesUp(t *testing.T) {
 	defer c.Shutdown()
 
 	leader := waitForLeader(t, c)
-	leaderNode := c.Nodes[leader].(*Node)
 
 	var lastCommitted int
 	for _, command := range []string{"a", "b"} {
-		index, _, err := leaderNode.Propose([]byte(command))
-		if err != nil {
-			t.Fatalf("Propose(%s): %v", command, err)
-		}
-		lastCommitted = index
+		lastCommitted = proposeOnLeader(t, c, []byte(command))
 	}
-	for id, node := range c.Nodes {
+	for _, node := range c.Nodes {
 		collectEntries(t, node.(*Node), lastCommitted, 3*time.Second)
-		_ = id
 	}
 
 	var followerID string
@@ -379,11 +405,8 @@ func TestRestartedFollowerCatchesUp(t *testing.T) {
 	}
 	c.Kill(followerID)
 
-	index, _, err := leaderNode.Propose([]byte("c"))
-	if err != nil {
-		t.Fatalf("Propose after kill: %v", err)
-	}
-	waitForCommit(t, leaderNode, index, 2*time.Second)
+	index := proposeOnLeader(t, c, []byte("c"))
+	waitForCommit(t, c.Nodes[waitForLeader(t, c)].(*Node), index, 2*time.Second)
 
 	restarted := newFileNode(t, followerID, peers, c.Net, dirs[followerID], 99)
 

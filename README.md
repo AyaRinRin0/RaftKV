@@ -4,7 +4,9 @@
 
 ## 当前状态
 
-2026-12-09：W1–W6 已完成。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，读写都经 Raft 日志提交，支持 `clientId + requestId` 会话去重和 Leader 重定向提示。快照包含 KV 数据与会话表，重启与 InstallSnapshot 均可恢复。3 节点真实集群验证了写入、Follower 返回 Leader 地址、重复请求返回缓存、Leader 宕机后新 Leader 继续读取。Web 控制台、Docker Compose 与配置中心示例（W8）尚未实现。
+2026-12-09：W1–W7 已完成。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，读写都经 Raft 日志提交，支持 `clientId + requestId` 会话去重和 Leader 重定向提示。测试覆盖 3/5 节点、故障切换、网络分区、丢包/延迟、随机杀节点、全集群重启、5000 次操作线性一致性检查与性能基线。Web 控制台、Docker Compose 与配置中心示例（W8）尚未实现。
+
+测试与验收结果见 [测试报告](docs/测试报告.md)，问题定位见 [问题解决记录](docs/问题解决记录.md)。
 
 进度与里程碑见 [项目进度计划](docs/项目进度计划.md)，需求与设计见 [项目规划书](docs/项目规划书.md)。
 
@@ -62,6 +64,7 @@ docs/                规划书、进度计划、汇报材料
 | `make start` / `make stop` | 启动 / 停止本地 3 节点集群 |
 | `make reset` | 停止并清理 `data/` |
 | `make clean` | 清理构建与运行数据 |
+| `./scripts/bench.sh` | 运行性能基线并保存原始输出到 `docs/assets/` |
 
 ## 开发约定
 

@@ -211,9 +211,9 @@ func newSnapshotNode(t *testing.T, id string, peers []string, net *transport.Net
 		Storage:            storage,
 		StateMachine:       sm,
 		SnapshotThreshold:  threshold,
-		ElectionTimeoutMin: 100 * time.Millisecond,
-		ElectionTimeoutMax: 200 * time.Millisecond,
-		HeartbeatInterval:  20 * time.Millisecond,
+		ElectionTimeoutMin: 300 * time.Millisecond,
+		ElectionTimeoutMax: 600 * time.Millisecond,
+		HeartbeatInterval:  50 * time.Millisecond,
 		RandSeed:           seed,
 		Logger:             testLogger(),
 	})
@@ -251,13 +251,12 @@ func TestInstallSnapshotCatchesUpLaggingFollower(t *testing.T) {
 	defer c.Shutdown()
 
 	leader := waitForLeader(t, c)
-	leaderNode := c.Nodes[leader].(*Node)
 
 	for _, command := range []string{"a=1", "b=2"} {
-		if _, _, err := leaderNode.Propose([]byte(command)); err != nil {
-			t.Fatalf("Propose(%s): %v", command, err)
-		}
+		proposeOnLeader(t, c, []byte(command))
 	}
+	leader = waitForLeader(t, c)
+	leaderNode := c.Nodes[leader].(*Node)
 	waitForStatus(t, leaderNode, "first entries applied", 3*time.Second, func(st Status) bool {
 		return st.LastApplied >= 3
 	})
@@ -277,10 +276,10 @@ func TestInstallSnapshotCatchesUpLaggingFollower(t *testing.T) {
 	c.Kill(followerID)
 
 	for _, command := range []string{"c=3", "d=4", "e=5", "f=6"} {
-		if _, _, err := leaderNode.Propose([]byte(command)); err != nil {
-			t.Fatalf("Propose(%s): %v", command, err)
-		}
+		proposeOnLeader(t, c, []byte(command))
 	}
+	leader = waitForLeader(t, c)
+	leaderNode = c.Nodes[leader].(*Node)
 	waitForStatus(t, leaderNode, "snapshot at index 6", 5*time.Second, func(st Status) bool {
 		return st.LastSnapshotIndex >= 6 && st.LastApplied >= 7
 	})
@@ -321,13 +320,12 @@ func TestInstallSnapshotRecoversFollowerWithLostData(t *testing.T) {
 	defer c.Shutdown()
 
 	leader := waitForLeader(t, c)
-	leaderNode := c.Nodes[leader].(*Node)
 
 	for _, command := range []string{"a=1", "b=2"} {
-		if _, _, err := leaderNode.Propose([]byte(command)); err != nil {
-			t.Fatalf("Propose(%s): %v", command, err)
-		}
+		proposeOnLeader(t, c, []byte(command))
 	}
+	leader = waitForLeader(t, c)
+	leaderNode := c.Nodes[leader].(*Node)
 	waitForStatus(t, leaderNode, "first entries applied", 3*time.Second, func(st Status) bool {
 		return st.LastApplied >= 3
 	})
@@ -349,10 +347,10 @@ func TestInstallSnapshotRecoversFollowerWithLostData(t *testing.T) {
 	}
 
 	for _, command := range []string{"c=3", "d=4", "e=5", "f=6"} {
-		if _, _, err := leaderNode.Propose([]byte(command)); err != nil {
-			t.Fatalf("Propose(%s): %v", command, err)
-		}
+		proposeOnLeader(t, c, []byte(command))
 	}
+	leader = waitForLeader(t, c)
+	leaderNode = c.Nodes[leader].(*Node)
 	waitForStatus(t, leaderNode, "snapshot at index 6", 5*time.Second, func(st Status) bool {
 		return st.LastSnapshotIndex >= 6 && st.LastApplied >= 7
 	})

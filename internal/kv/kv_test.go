@@ -252,9 +252,9 @@ func newFileKVNode(t *testing.T, id string, peers []string, net *transport.Netwo
 		Storage:            storage,
 		StateMachine:       server,
 		SnapshotThreshold:  threshold,
-		ElectionTimeoutMin: 100 * time.Millisecond,
-		ElectionTimeoutMax: 200 * time.Millisecond,
-		HeartbeatInterval:  20 * time.Millisecond,
+		ElectionTimeoutMin: 300 * time.Millisecond,
+		ElectionTimeoutMax: 600 * time.Millisecond,
+		HeartbeatInterval:  50 * time.Millisecond,
 		RandSeed:           seed,
 		Logger:             kvTestLogger(),
 	})

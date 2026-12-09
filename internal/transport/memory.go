@@ -4,16 +4,19 @@ import (
 	"fmt"
 	"math/rand"
 	"sync"
+	"time"
 )
 
 // Network is an in-memory, synchronous transport used by tests. It supports a
-// configurable drop rate, directional link blocking and a fixed seed so
-// failures are reproducible.
+// configurable drop rate, random delay, directional link blocking and a fixed
+// seed so failures are reproducible. Random delay plus concurrent callers also
+// produces message reordering.
 type Network struct {
 	mu       sync.RWMutex
 	handlers map[string]Handler
 	blocked  map[link]bool
 	dropRate float64
+	delayMax time.Duration
 	rng      *rand.Rand
 }
 
@@ -56,6 +59,17 @@ func (n *Network) SetDropRate(p float64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.dropRate = p
+}
+
+// SetMaxDelay sets the upper bound of a random delay applied to each message.
+// Zero disables delay.
+func (n *Network) SetMaxDelay(d time.Duration) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if d < 0 {
+		d = 0
+	}
+	n.delayMax = d
 }
 
 // Block drops messages sent from one node to another, simulating a one-way
@@ -118,6 +132,7 @@ func (c *client) RequestVote(peerID string, args RequestVoteArgs) (RequestVoteRe
 	if err != nil {
 		return RequestVoteReply{}, err
 	}
+	c.delay()
 	return h.RequestVote(args), nil
 }
 
@@ -126,6 +141,7 @@ func (c *client) AppendEntries(peerID string, args AppendEntriesArgs) (AppendEnt
 	if err != nil {
 		return AppendEntriesReply{}, err
 	}
+	c.delay()
 	return h.AppendEntries(args), nil
 }
 
@@ -134,5 +150,19 @@ func (c *client) InstallSnapshot(peerID string, args InstallSnapshotArgs) (Insta
 	if err != nil {
 		return InstallSnapshotReply{}, err
 	}
+	c.delay()
 	return h.InstallSnapshot(args), nil
+}
+
+func (c *client) delay() {
+	c.net.mu.Lock()
+	maxDelay := c.net.delayMax
+	var d time.Duration
+	if maxDelay > 0 {
+		d = time.Duration(c.net.rng.Int63n(int64(maxDelay) + 1))
+	}
+	c.net.mu.Unlock()
+	if d > 0 {
+		time.Sleep(d)
+	}
 }

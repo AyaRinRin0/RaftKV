@@ -1,0 +1,14 @@
+# RaftKV performance baseline
+2026-12-09T15:19:12+08:00
+Linux LAPTOP-94SPVH74 6.6.87.2-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Thu Jun  5 18:30:46 UTC 2025 x86_64 x86_64 x86_64 GNU/Linux
+go version go1.27.1 linux/amd64
+nproc: 32
+
+=== RUN   TestPerformanceBaselineMemory
+    performance_test.go:42: performance baseline (memory): nodes=3 operations=1000 total=9ms throughput=106775.1 ops/s p50=5µs p99=41µs
+--- PASS: TestPerformanceBaselineMemory (0.13s)
+=== RUN   TestPerformanceBaseline
+    performance_test.go:80: performance baseline: nodes=3 operations=200 total=2.309s throughput=86.6 ops/s p50=10.895ms p99=17.523ms
+--- PASS: TestPerformanceBaseline (2.60s)
+PASS
+ok  	raftkv/test	2.739s
