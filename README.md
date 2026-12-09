@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-2026-12-09：W1–W5 已完成。节点配置、net/rpc 传输、测试集群、随机超时选举、心跳、任期/投票持久化、日志复制、冲突回退、commitIndex 推进、新 Leader no-op、Apply 通道均已实现；日志使用"长度 + 负载 + CRC32"的 WAL 追加写并 fsync，启动时扫描并截断不完整尾部，冲突截断也会持久化。快照支持阈值触发、状态机 `Snapshot/Restore`、日志与 WAL 前缀压缩、快照文件原子写、重启加载快照，以及通过 InstallSnapshot 帮助滞后节点追赶。3 节点集群可自动选举与复制，`kill -9` Leader 后新 Leader 继承日志；崩溃节点重启后可从磁盘恢复。快照目前通过测试用状态机验证，主程序会在 W6 接入 KV 状态机后启用；KV API 尚未实现。
+2026-12-09：W1–W6 已完成。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，读写都经 Raft 日志提交，支持 `clientId + requestId` 会话去重和 Leader 重定向提示。快照包含 KV 数据与会话表，重启与 InstallSnapshot 均可恢复。3 节点真实集群验证了写入、Follower 返回 Leader 地址、重复请求返回缓存、Leader 宕机后新 Leader 继续读取。Web 控制台、Docker Compose 与配置中心示例（W8）尚未实现。
 
 进度与里程碑见 [项目进度计划](docs/项目进度计划.md)，需求与设计见 [项目规划书](docs/项目规划书.md)。
 
@@ -17,8 +17,18 @@ make build
 make test
 make start        # 启动 3 个节点（8001～8003），等待 /healthz 就绪
 curl http://127.0.0.1:8001/status   # role / term / leader
+
+# 写请求发到任意节点；非 Leader 会返回 503 和 leaderAddr
+curl -X PUT http://127.0.0.1:8001/kv/course \
+  -H 'Content-Type: application/json' \
+  -d '{"value":"software engineering"}'
+curl http://127.0.0.1:8001/kv/course
+curl http://127.0.0.1:8001/kv
+
 make stop
 ```
+
+重试去重使用请求头 `X-Client-ID` 与 `X-Request-ID`：客户端重试时必须复用同一组值，服务端在 Apply 阶段识别重复请求并返回首次结果。GET 单键是经 Raft 提交的线性一致读；`GET /kv` 列表读取本节点已应用状态，供控制台展示，不作为线性一致读验收项。
 
 单节点运行：
 

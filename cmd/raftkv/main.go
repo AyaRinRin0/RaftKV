@@ -15,6 +15,7 @@ import (
 
 	"raftkv/internal/api"
 	"raftkv/internal/config"
+	"raftkv/internal/kv"
 	"raftkv/internal/raft"
 	"raftkv/internal/transport"
 )
@@ -55,17 +56,21 @@ func run(configPath string) error {
 		}
 	}
 
+	kvServer := kv.NewServer()
+
 	node, err := raft.NewNode(raft.Options{
 		ID:                cfg.ID,
 		Peers:             peerIDs,
 		Transport:         transport.NewRPCTransport(rpcAddrs, 500*time.Millisecond),
 		Storage:           storage,
+		StateMachine:      kvServer,
 		RandSeed:          time.Now().UnixNano(),
 		HeartbeatInterval: 100 * time.Millisecond,
 	})
 	if err != nil {
 		return fmt.Errorf("create raft node: %w", err)
 	}
+	kvServer.SetNode(node)
 
 	rpcServer, err := transport.NewRPCServer(cfg.RPCAddr, node)
 	if err != nil {
@@ -79,7 +84,7 @@ func run(configPath string) error {
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           api.New(cfg, node).Handler(),
+		Handler:           api.New(cfg, node, kvServer).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
