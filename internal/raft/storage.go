@@ -16,6 +16,7 @@ import (
 
 const (
 	raftStateFileName = "raft-state.json"
+	snapshotFileName  = "raft-snapshot.json"
 	walFileName       = "raft-log.wal"
 	maxRecordSize     = 64 << 20 // 64 MiB guard against corrupt length fields
 	recordHeaderSize  = 4
@@ -28,8 +29,16 @@ type PersistentState struct {
 	VotedFor    string `json:"voted_for"`
 }
 
-// Storage persists Raft's hard state and replicated log. Log writes must be
-// durable before the corresponding RPC or Propose is acknowledged.
+// Snapshot is the state machine's compacted state at LastIncludedIndex.
+type Snapshot struct {
+	LastIncludedIndex int    `json:"last_included_index"`
+	LastIncludedTerm  int    `json:"last_included_term"`
+	Data              []byte `json:"data"`
+}
+
+// Storage persists Raft's hard state, replicated log and snapshots. Log and
+// snapshot writes must be durable before the corresponding RPC or Propose is
+// acknowledged.
 type Storage interface {
 	SaveState(state PersistentState) error
 	LoadState() (PersistentState, error)
@@ -37,13 +46,19 @@ type Storage interface {
 	LoadLog() ([]transport.LogEntry, error)
 	AppendLog(entries ...transport.LogEntry) error
 	TruncateLog(fromIndex int) error
+	CompactLog(lastIncludedIndex int) error
+
+	SaveSnapshot(snapshot Snapshot) error
+	LoadSnapshot() (*Snapshot, error)
 }
 
 // MemoryStorage is an in-memory Storage for tests.
 type MemoryStorage struct {
-	mu    sync.Mutex
-	state PersistentState
-	log   []transport.LogEntry
+	mu        sync.Mutex
+	state     PersistentState
+	log       []transport.LogEntry
+	baseIndex int
+	snapshot  *Snapshot
 }
 
 // NewMemoryStorage returns an empty in-memory storage.
@@ -64,7 +79,7 @@ func (s *MemoryStorage) LoadState() (PersistentState, error) {
 	return s.state, nil
 }
 
-// LoadLog returns a copy of the in-memory log.
+// LoadLog returns a copy of the in-memory log (entries after the snapshot).
 func (s *MemoryStorage) LoadLog() ([]transport.LogEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,7 +94,7 @@ func (s *MemoryStorage) AppendLog(entries ...transport.LogEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	expected := 1
+	expected := s.baseIndex + 1
 	if len(s.log) > 0 {
 		expected = s.log[len(s.log)-1].Index + 1
 	}
@@ -114,32 +129,77 @@ func (s *MemoryStorage) TruncateLog(fromIndex int) error {
 	return nil
 }
 
-// FileStorage stores term/vote in a small JSON file and the log in a
-// checksummed append-only WAL. A partial or corrupt tail is truncated on load,
-// which gives crash consistency for an interrupted append.
-type FileStorage struct {
-	dir       string
-	statePath string
-	walPath   string
+// CompactLog drops entries up to and including lastIncludedIndex.
+func (s *MemoryStorage) CompactLog(lastIncludedIndex int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	mu      sync.Mutex
-	wal     *os.File
-	entries []transport.LogEntry
-	offsets map[int]int64 // entry index -> record start offset
+	if lastIncludedIndex <= s.baseIndex {
+		return nil
+	}
+	kept := make([]transport.LogEntry, 0, len(s.log))
+	for _, entry := range s.log {
+		if entry.Index > lastIncludedIndex {
+			kept = append(kept, entry)
+		}
+	}
+	s.log = kept
+	s.baseIndex = lastIncludedIndex
+	return nil
+}
+
+// SaveSnapshot stores a copy of the snapshot.
+func (s *MemoryStorage) SaveSnapshot(snapshot Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := snapshot
+	copied.Data = append([]byte(nil), snapshot.Data...)
+	s.snapshot = &copied
+	return nil
+}
+
+// LoadSnapshot returns a copy of the stored snapshot, or nil.
+func (s *MemoryStorage) LoadSnapshot() (*Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshot == nil {
+		return nil, nil
+	}
+	copied := *s.snapshot
+	copied.Data = append([]byte(nil), s.snapshot.Data...)
+	return &copied, nil
+}
+
+// FileStorage stores term/vote in a JSON file, the log in a checksummed
+// append-only WAL and the snapshot in a JSON file. A partial or corrupt WAL
+// tail is truncated on load, which gives crash consistency for an interrupted
+// append.
+type FileStorage struct {
+	dir          string
+	statePath    string
+	snapshotPath string
+	walPath      string
+
+	mu        sync.Mutex
+	wal       *os.File
+	entries   []transport.LogEntry
+	offsets   map[int]int64 // entry index -> record start offset
+	baseIndex int
 }
 
 // NewFileStorage creates dir if needed, opens the WAL and recovers its valid
-// prefix.
+// prefix. The snapshot, if present, sets the log's base index.
 func NewFileStorage(dir string) (*FileStorage, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir %s: %w", dir, err)
 	}
 
 	s := &FileStorage{
-		dir:       dir,
-		statePath: filepath.Join(dir, raftStateFileName),
-		walPath:   filepath.Join(dir, walFileName),
-		offsets:   make(map[int]int64),
+		dir:          dir,
+		statePath:    filepath.Join(dir, raftStateFileName),
+		snapshotPath: filepath.Join(dir, snapshotFileName),
+		walPath:      filepath.Join(dir, walFileName),
+		offsets:      make(map[int]int64),
 	}
 	if err := s.openWAL(); err != nil {
 		return nil, err
@@ -147,9 +207,16 @@ func NewFileStorage(dir string) (*FileStorage, error) {
 	return s, nil
 }
 
-// openWAL opens the log, scans the valid prefix and truncates any partial or
-// corrupt tail left by a crash.
 func (s *FileStorage) openWAL() error {
+	snapshot, err := s.loadSnapshotFile()
+	if err != nil {
+		return err
+	}
+	baseIndex := 0
+	if snapshot != nil {
+		baseIndex = snapshot.LastIncludedIndex
+	}
+
 	f, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("open wal %s: %w", s.walPath, err)
@@ -161,7 +228,7 @@ func (s *FileStorage) openWAL() error {
 		return fmt.Errorf("read wal %s: %w", s.walPath, err)
 	}
 
-	entries, offsets, goodOffset, err := decodeWAL(data)
+	entries, offsets, goodOffset, err := decodeWAL(data, baseIndex)
 	if err != nil {
 		_ = f.Close()
 		return fmt.Errorf("scan wal %s: %w", s.walPath, err)
@@ -189,6 +256,7 @@ func (s *FileStorage) openWAL() error {
 	s.wal = f
 	s.entries = entries
 	s.offsets = offsets
+	s.baseIndex = baseIndex
 	return nil
 }
 
@@ -210,34 +278,7 @@ func (s *FileStorage) SaveState(state PersistentState) error {
 	if err != nil {
 		return fmt.Errorf("marshal raft state: %w", err)
 	}
-
-	tmp, err := os.CreateTemp(s.dir, "raft-state-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp state file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("write temp state file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("fsync temp state file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temp state file: %w", err)
-	}
-	if err := os.Rename(tmpName, s.statePath); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("rename state file: %w", err)
-	}
-	return syncDir(s.dir)
+	return writeFileAtomic(s.dir, s.statePath, "raft-state-*.tmp", data)
 }
 
 // LoadState reads the state file; a missing file means fresh state.
@@ -278,7 +319,7 @@ func (s *FileStorage) AppendLog(entries ...transport.LogEntry) error {
 		return errors.New("storage: wal is closed")
 	}
 
-	expected := 1
+	expected := s.baseIndex + 1
 	if len(s.entries) > 0 {
 		expected = s.entries[len(s.entries)-1].Index + 1
 	}
@@ -377,6 +418,165 @@ func (s *FileStorage) TruncateLog(fromIndex int) error {
 	return nil
 }
 
+// CompactLog rewrites the WAL with only entries after lastIncludedIndex. It is
+// called after the snapshot covering that index has been fsynced.
+func (s *FileStorage) CompactLog(lastIncludedIndex int) error {
+	if lastIncludedIndex <= 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.wal == nil {
+		return errors.New("storage: wal is closed")
+	}
+	if lastIncludedIndex <= s.baseIndex {
+		return nil
+	}
+
+	kept := make([]transport.LogEntry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		if entry.Index > lastIncludedIndex {
+			kept = append(kept, entry)
+		}
+	}
+	expected := lastIncludedIndex + 1
+	for _, entry := range kept {
+		if entry.Index != expected {
+			return fmt.Errorf("storage: compact log gap at index %d, want %d", entry.Index, expected)
+		}
+		expected++
+	}
+
+	tmp, err := os.CreateTemp(s.dir, "raft-log-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp wal: %w", err)
+	}
+	tmpName := tmp.Name()
+
+	offsets := make(map[int]int64, len(kept))
+	var offset int64
+	for _, entry := range kept {
+		record := encodeRecord(encodeEntryPayload(entry))
+		if _, err := tmp.Write(record); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("write temp wal: %w", err)
+		}
+		offsets[entry.Index] = offset
+		offset += int64(len(record))
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("fsync temp wal: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temp wal: %w", err)
+	}
+	if err := os.Rename(tmpName, s.walPath); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace wal: %w", err)
+	}
+
+	// The old handle still points at the unlinked file; close it and reopen
+	// the new WAL so subsequent appends use the compacted file.
+	_ = s.wal.Close()
+	newFile, err := os.OpenFile(s.walPath, os.O_RDWR, 0o644)
+	if err != nil {
+		s.wal = nil
+		return fmt.Errorf("reopen compacted wal: %w", err)
+	}
+	if _, err := newFile.Seek(0, io.SeekEnd); err != nil {
+		_ = newFile.Close()
+		s.wal = nil
+		return fmt.Errorf("seek compacted wal: %w", err)
+	}
+	if err := newFile.Sync(); err != nil {
+		_ = newFile.Close()
+		s.wal = nil
+		return fmt.Errorf("fsync compacted wal: %w", err)
+	}
+	if err := syncDir(s.dir); err != nil {
+		_ = newFile.Close()
+		s.wal = nil
+		return err
+	}
+
+	s.wal = newFile
+	s.entries = kept
+	s.offsets = offsets
+	s.baseIndex = lastIncludedIndex
+	return nil
+}
+
+// SaveSnapshot atomically writes the snapshot file.
+func (s *FileStorage) SaveSnapshot(snapshot Snapshot) error {
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return fmt.Errorf("marshal snapshot: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeFileAtomic(s.dir, s.snapshotPath, "raft-snapshot-*.tmp", data)
+}
+
+// LoadSnapshot reads the snapshot file; a missing file returns nil.
+func (s *FileStorage) LoadSnapshot() (*Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadSnapshotFile()
+}
+
+func (s *FileStorage) loadSnapshotFile() (*Snapshot, error) {
+	data, err := os.ReadFile(s.snapshotPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read snapshot file: %w", err)
+	}
+
+	var snapshot Snapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return nil, fmt.Errorf("parse snapshot file: %w", err)
+	}
+	snapshot.Data = append([]byte(nil), snapshot.Data...)
+	return &snapshot, nil
+}
+
+func writeFileAtomic(dir, path, prefix string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, prefix)
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("fsync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	return syncDir(dir)
+}
+
 func encodeEntryPayload(entry transport.LogEntry) []byte {
 	payload := make([]byte, 8+8+4+len(entry.Command))
 	binary.BigEndian.PutUint64(payload[0:8], uint64(entry.Term))
@@ -409,13 +609,15 @@ func encodeRecord(payload []byte) []byte {
 }
 
 // decodeWAL returns the valid prefix of entries, their offsets and the byte
-// length of that prefix. A short, oversized or checksum-invalid record ends
-// the prefix and is treated as a crash tail.
-func decodeWAL(data []byte) ([]transport.LogEntry, map[int]int64, int64, error) {
+// length of that prefix. Records at or below baseIndex are skipped; the first
+// kept entry must be baseIndex+1. A short, oversized or checksum-invalid record
+// ends the prefix and is treated as a crash tail.
+func decodeWAL(data []byte, baseIndex int) ([]transport.LogEntry, map[int]int64, int64, error) {
 	entries := make([]transport.LogEntry, 0)
 	offsets := make(map[int]int64)
 
 	offset := 0
+	prevIndex := 0
 	for offset < len(data) {
 		recordStart := offset
 		if len(data)-offset < recordHeaderSize {
@@ -441,16 +643,25 @@ func decodeWAL(data []byte) ([]transport.LogEntry, map[int]int64, int64, error) 
 			break
 		}
 
-		expected := 1
-		if len(entries) > 0 {
-			expected = entries[len(entries)-1].Index + 1
-		}
-		if entry.Index != expected {
+		if prevIndex == 0 {
+			// A fresh WAL starts at index 1; a compacted WAL starts at
+			// baseIndex+1.
+			if entry.Index != 1 && entry.Index != baseIndex+1 {
+				break
+			}
+		} else if entry.Index != prevIndex+1 {
 			break
 		}
+		prevIndex = entry.Index
 
-		entries = append(entries, entry)
-		offsets[entry.Index] = int64(recordStart)
+		if entry.Index > baseIndex {
+			if len(entries) == 0 && entry.Index != baseIndex+1 {
+				break
+			}
+			entries = append(entries, entry)
+			offsets[entry.Index] = int64(recordStart)
+		}
+
 		offset += recordLen
 	}
 

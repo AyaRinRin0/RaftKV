@@ -60,9 +60,11 @@ type InstallSnapshotArgs struct {
 	Data              []byte
 }
 
-// InstallSnapshotReply is the response to InstallSnapshot.
+// InstallSnapshotReply is the response to InstallSnapshot. Success reports
+// whether the follower durably installed the snapshot.
 type InstallSnapshotReply struct {
-	Term int
+	Term    int
+	Success bool
 }
 
 // Handler is implemented by a Raft node. The in-memory network dispatches

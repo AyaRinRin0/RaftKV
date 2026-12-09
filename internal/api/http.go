@@ -61,15 +61,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node":         st.ID,
-		"role":         st.Role,
-		"term":         st.Term,
-		"commitIndex":  st.CommitIndex,
-		"lastApplied":  st.LastApplied,
-		"lastLogIndex": st.LastLogIndex,
-		"lastLogTerm":  st.LastLogTerm,
-		"leader":       st.LeaderID,
-		"peers":        peers,
+		"node":              st.ID,
+		"role":              st.Role,
+		"term":              st.Term,
+		"commitIndex":       st.CommitIndex,
+		"lastApplied":       st.LastApplied,
+		"lastLogIndex":      st.LastLogIndex,
+		"lastLogTerm":       st.LastLogTerm,
+		"baseIndex":         st.BaseIndex,
+		"lastSnapshotIndex": st.LastSnapshotIndex,
+		"leader":            st.LeaderID,
+		"peers":             peers,
 	})
 }
 

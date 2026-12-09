@@ -52,12 +52,25 @@ func (e *NotLeaderError) Error() string {
 	return fmt.Sprintf("raft: not leader (leader=%s)", e.LeaderID)
 }
 
+// StateMachine is the application state driven by committed entries. Apply is
+// invoked by the single apply loop; Snapshot and Restore are serialized with
+// Apply by the node. Implementations do not need their own locking, but must
+// not call back into the Node.
+type StateMachine interface {
+	Apply(entry transport.LogEntry)
+	Snapshot() ([]byte, error)
+	Restore(data []byte) error
+}
+
 // Options configures a Node.
 type Options struct {
 	ID        string
 	Peers     []string // all members including self
 	Transport transport.Transport
 	Storage   Storage
+
+	StateMachine      StateMachine
+	SnapshotThreshold int // entries applied since the last snapshot; 0 uses 1000, <0 disables
 
 	ElectionTimeoutMin time.Duration
 	ElectionTimeoutMax time.Duration
@@ -69,14 +82,16 @@ type Options struct {
 
 // Status is a thread-safe snapshot for /status.
 type Status struct {
-	ID           string
-	Role         string
-	Term         int
-	LeaderID     string
-	CommitIndex  int
-	LastApplied  int
-	LastLogIndex int
-	LastLogTerm  int
+	ID                string
+	Role              string
+	Term              int
+	LeaderID          string
+	CommitIndex       int
+	LastApplied       int
+	LastLogIndex      int
+	LastLogTerm       int
+	BaseIndex         int
+	LastSnapshotIndex int
 }
 
 // Node is one member of a Raft cluster.
@@ -104,13 +119,23 @@ type Node struct {
 	electionDeadline time.Time
 	votesGranted     int
 
-	nextIndex   map[string]int
-	matchIndex  map[string]int
-	replicating map[string]bool
+	nextIndex     map[string]int
+	matchIndex    map[string]int
+	replicating   map[string]bool
+	needsSnapshot map[string]bool
 
 	applyCh     chan transport.LogEntry
 	applyNotify chan struct{}
 	replicateCh chan struct{}
+
+	stateMachine      StateMachine
+	snapshotThreshold int
+	publishApply      bool
+	smMu              sync.Mutex
+	snapMu            sync.Mutex
+	lastSnapshotIndex int
+	lastSnapshotTerm  int
+	snapshotData      []byte
 
 	started  bool
 	stopOnce sync.Once
@@ -164,9 +189,48 @@ func NewNode(opts Options) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raft: load persistent state: %w", err)
 	}
+	snapshot, err := opts.Storage.LoadSnapshot()
+	if err != nil {
+		return nil, fmt.Errorf("raft: load snapshot: %w", err)
+	}
 	entries, err := opts.Storage.LoadLog()
 	if err != nil {
 		return nil, fmt.Errorf("raft: load persistent log: %w", err)
+	}
+
+	baseIndex, baseTerm := 0, 0
+	commitIndex, lastApplied := 0, 0
+	lastSnapshotIndex, lastSnapshotTerm := 0, 0
+	var snapshotData []byte
+	if snapshot != nil && snapshot.LastIncludedIndex > 0 {
+		baseIndex = snapshot.LastIncludedIndex
+		baseTerm = snapshot.LastIncludedTerm
+		commitIndex = baseIndex
+		lastApplied = baseIndex
+		lastSnapshotIndex = baseIndex
+		lastSnapshotTerm = baseTerm
+		snapshotData = append([]byte(nil), snapshot.Data...)
+		if opts.StateMachine != nil {
+			if err := opts.StateMachine.Restore(snapshot.Data); err != nil {
+				return nil, fmt.Errorf("raft: restore snapshot at index %d: %w", baseIndex, err)
+			}
+		}
+	}
+
+	kept := make([]transport.LogEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Index > baseIndex {
+			kept = append(kept, entry)
+		}
+	}
+	entries = kept
+
+	threshold := opts.SnapshotThreshold
+	if threshold == 0 {
+		threshold = 1000
+	}
+	if threshold < 0 {
+		threshold = 0
 	}
 
 	return &Node{
@@ -178,7 +242,9 @@ func NewNode(opts Options) (*Node, error) {
 		currentTerm:       state.CurrentTerm,
 		votedFor:          state.VotedFor,
 		role:              Follower,
-		log:               Log{entries: entries},
+		commitIndex:       commitIndex,
+		lastApplied:       lastApplied,
+		log:               Log{entries: entries, baseIndex: baseIndex, baseTerm: baseTerm},
 		electionMin:       electMin,
 		electionMax:       electMax,
 		heartbeatInterval: heartbeat,
@@ -186,9 +252,16 @@ func NewNode(opts Options) (*Node, error) {
 		nextIndex:         make(map[string]int, len(opts.Peers)),
 		matchIndex:        make(map[string]int, len(opts.Peers)),
 		replicating:       make(map[string]bool, len(opts.Peers)),
+		needsSnapshot:     make(map[string]bool, len(opts.Peers)),
 		applyCh:           make(chan transport.LogEntry, 256),
 		applyNotify:       make(chan struct{}, 1),
 		replicateCh:       make(chan struct{}, 1),
+		stateMachine:      opts.StateMachine,
+		snapshotThreshold: threshold,
+		publishApply:      opts.StateMachine == nil,
+		lastSnapshotIndex: lastSnapshotIndex,
+		lastSnapshotTerm:  lastSnapshotTerm,
+		snapshotData:      snapshotData,
 		stopCh:            make(chan struct{}),
 		resetCh:           make(chan struct{}, 1),
 	}, nil
@@ -233,14 +306,16 @@ func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return Status{
-		ID:           n.id,
-		Role:         n.role.String(),
-		Term:         n.currentTerm,
-		LeaderID:     n.leaderID,
-		CommitIndex:  n.commitIndex,
-		LastApplied:  n.lastApplied,
-		LastLogIndex: n.log.LastIndex(),
-		LastLogTerm:  n.log.LastTerm(),
+		ID:                n.id,
+		Role:              n.role.String(),
+		Term:              n.currentTerm,
+		LeaderID:          n.leaderID,
+		CommitIndex:       n.commitIndex,
+		LastApplied:       n.lastApplied,
+		LastLogIndex:      n.log.LastIndex(),
+		LastLogTerm:       n.log.LastTerm(),
+		BaseIndex:         n.log.BaseIndex(),
+		LastSnapshotIndex: n.lastSnapshotIndex,
 	}
 }
 
@@ -438,11 +513,14 @@ func (n *Node) appendEntriesLocked(args transport.AppendEntriesArgs) bool {
 
 // InstallSnapshot is a placeholder until W5; it still maintains leader liveness.
 func (n *Node) InstallSnapshot(args transport.InstallSnapshotArgs) transport.InstallSnapshotReply {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.snapMu.Lock()
+	defer n.snapMu.Unlock()
 
+	n.mu.Lock()
 	if args.Term < n.currentTerm {
-		return transport.InstallSnapshotReply{Term: n.currentTerm}
+		term := n.currentTerm
+		n.mu.Unlock()
+		return transport.InstallSnapshotReply{Term: term, Success: false}
 	}
 	if args.Term > n.currentTerm {
 		n.stepDownLocked(args.Term, args.LeaderID)
@@ -453,7 +531,55 @@ func (n *Node) InstallSnapshot(args transport.InstallSnapshotArgs) transport.Ins
 	n.votesGranted = 0
 	n.resetElectionDeadlineLocked()
 	n.signalReset()
-	return transport.InstallSnapshotReply{Term: n.currentTerm}
+
+	if args.LastIncludedIndex <= n.commitIndex {
+		term := n.currentTerm
+		n.mu.Unlock()
+		return transport.InstallSnapshotReply{Term: term, Success: true}
+	}
+	term := n.currentTerm
+	n.mu.Unlock()
+
+	if n.stateMachine != nil {
+		n.smMu.Lock()
+		err := n.stateMachine.Restore(args.Data)
+		n.smMu.Unlock()
+		if err != nil {
+			n.logger.Error("restore installed snapshot", "index", args.LastIncludedIndex, "err", err)
+			return transport.InstallSnapshotReply{Term: term, Success: false}
+		}
+	}
+
+	snapshot := Snapshot{
+		LastIncludedIndex: args.LastIncludedIndex,
+		LastIncludedTerm:  args.LastIncludedTerm,
+		Data:              append([]byte(nil), args.Data...),
+	}
+	if err := n.storage.SaveSnapshot(snapshot); err != nil {
+		n.logger.Error("persist installed snapshot", "index", args.LastIncludedIndex, "err", err)
+		return transport.InstallSnapshotReply{Term: term, Success: false}
+	}
+	if err := n.storage.TruncateLog(args.LastIncludedIndex + 1); err != nil {
+		n.logger.Error("truncate log for snapshot", "index", args.LastIncludedIndex, "err", err)
+		return transport.InstallSnapshotReply{Term: term, Success: false}
+	}
+	if err := n.storage.CompactLog(args.LastIncludedIndex); err != nil {
+		n.logger.Error("compact log for snapshot", "index", args.LastIncludedIndex, "err", err)
+		return transport.InstallSnapshotReply{Term: term, Success: false}
+	}
+
+	n.mu.Lock()
+	n.log.InstallSnapshot(args.LastIncludedIndex, args.LastIncludedTerm)
+	n.commitIndex = args.LastIncludedIndex
+	n.lastApplied = args.LastIncludedIndex
+	n.lastSnapshotIndex = args.LastIncludedIndex
+	n.lastSnapshotTerm = args.LastIncludedTerm
+	n.snapshotData = append([]byte(nil), args.Data...)
+	n.mu.Unlock()
+
+	n.logger.Info("installed snapshot",
+		"index", args.LastIncludedIndex, "term", args.LastIncludedTerm, "bytes", len(args.Data))
+	return transport.InstallSnapshotReply{Term: term, Success: true}
 }
 
 func (n *Node) electionLoop() {
@@ -535,25 +661,89 @@ func (n *Node) applyLoop() {
 		}
 		entry, ok := n.log.Entry(next)
 		if !ok {
-			// Compacted away by a snapshot; W5 will deliver state directly.
+			// The entry is covered by a snapshot; skip to the next index.
 			n.lastApplied = next
 			n.mu.Unlock()
 			continue
 		}
 		n.mu.Unlock()
 
-		select {
-		case n.applyCh <- entry:
-		case <-n.stopCh:
-			return
+		if n.stateMachine != nil {
+			n.smMu.Lock()
+			n.mu.Lock()
+			// Re-check under the state machine lock: InstallSnapshot may have
+			// restored a newer state while this entry was being fetched.
+			shouldApply := n.lastApplied+1 == entry.Index
+			n.mu.Unlock()
+			if shouldApply {
+				n.stateMachine.Apply(entry)
+			}
+			n.smMu.Unlock()
+		} else if n.publishApply {
+			select {
+			case n.applyCh <- entry:
+			case <-n.stopCh:
+				return
+			}
 		}
 
 		n.mu.Lock()
 		if n.lastApplied < entry.Index {
 			n.lastApplied = entry.Index
 		}
+		trigger := n.stateMachine != nil &&
+			n.snapshotThreshold > 0 &&
+			n.lastApplied-n.lastSnapshotIndex >= n.snapshotThreshold
+		snapIndex := n.lastApplied
 		n.mu.Unlock()
+
+		if trigger {
+			n.takeSnapshot(snapIndex)
+		}
 	}
+}
+
+// takeSnapshot asks the state machine for its current state, persists it, then
+// compacts the log. It runs inside the apply loop, so no Apply is in progress;
+// snapMu serializes it with InstallSnapshot.
+func (n *Node) takeSnapshot(index int) {
+	n.snapMu.Lock()
+	defer n.snapMu.Unlock()
+
+	n.mu.Lock()
+	if n.stateMachine == nil || index <= n.lastSnapshotIndex || index > n.lastApplied {
+		n.mu.Unlock()
+		return
+	}
+	term := n.log.Term(index)
+	n.mu.Unlock()
+
+	n.smMu.Lock()
+	data, err := n.stateMachine.Snapshot()
+	n.smMu.Unlock()
+	if err != nil {
+		n.logger.Error("state machine snapshot", "index", index, "err", err)
+		return
+	}
+
+	snapshot := Snapshot{LastIncludedIndex: index, LastIncludedTerm: term, Data: data}
+	if err := n.storage.SaveSnapshot(snapshot); err != nil {
+		n.logger.Error("persist snapshot", "index", index, "err", err)
+		return
+	}
+	if err := n.storage.CompactLog(index); err != nil {
+		n.logger.Error("compact persistent log", "index", index, "err", err)
+		return
+	}
+
+	n.mu.Lock()
+	n.log.Compact(index, term)
+	n.lastSnapshotIndex = index
+	n.lastSnapshotTerm = term
+	n.snapshotData = append([]byte(nil), data...)
+	n.mu.Unlock()
+
+	n.logger.Info("created snapshot", "index", index, "term", term, "bytes", len(data))
 }
 
 func (n *Node) startElection() {
@@ -673,6 +863,54 @@ func (n *Node) replicateToPeer(peer string) {
 		if next > n.log.LastIndex()+1 {
 			next = n.log.LastIndex() + 1
 		}
+
+		// If the entry this follower needs is already compacted into the
+		// leader's snapshot, ship the snapshot instead of the log prefix.
+		// needsSnapshot also covers a follower that lost its local data while
+		// the leader still remembers an old matchIndex.
+		needSnapshot := n.log.BaseIndex() > 0 &&
+			(n.needsSnapshot[peer] ||
+				(n.matchIndex[peer] < n.log.BaseIndex() && next <= n.log.BaseIndex()+1))
+		if needSnapshot {
+			snapIndex := n.log.BaseIndex()
+			snapTerm := n.log.BaseTerm()
+			data := append([]byte(nil), n.snapshotData...)
+			n.mu.Unlock()
+
+			reply, err := n.transport.InstallSnapshot(peer, transport.InstallSnapshotArgs{
+				Term:              term,
+				LeaderID:          n.id,
+				LastIncludedIndex: snapIndex,
+				LastIncludedTerm:  snapTerm,
+				Data:              data,
+			})
+			if err != nil {
+				return
+			}
+
+			n.mu.Lock()
+			if reply.Term > n.currentTerm {
+				n.stepDownLocked(reply.Term, "")
+				n.mu.Unlock()
+				return
+			}
+			if n.role != Leader || n.currentTerm != term {
+				n.mu.Unlock()
+				return
+			}
+			if !reply.Success {
+				n.mu.Unlock()
+				return
+			}
+			if snapIndex > n.matchIndex[peer] {
+				n.matchIndex[peer] = snapIndex
+			}
+			n.nextIndex[peer] = snapIndex + 1
+			n.needsSnapshot[peer] = false
+			n.mu.Unlock()
+			continue
+		}
+
 		prevIndex := next - 1
 		prevTerm := n.log.Term(prevIndex)
 		entries := n.log.Slice(next, n.log.LastIndex()+1)
@@ -711,6 +949,9 @@ func (n *Node) replicateToPeer(peer string) {
 			if match > n.matchIndex[peer] {
 				n.matchIndex[peer] = match
 			}
+			if match >= n.log.BaseIndex() {
+				n.needsSnapshot[peer] = false
+			}
 			n.nextIndex[peer] = match + 1
 			n.advanceCommitLocked()
 
@@ -739,6 +980,13 @@ func (n *Node) replicateToPeer(peer string) {
 		if max := n.log.LastIndex() + 1; newNext > max {
 			newNext = max
 		}
+		if n.log.BaseIndex() > 0 && newNext <= n.log.BaseIndex()+1 {
+			// The follower needs an entry at or before the snapshot boundary;
+			// fall back to InstallSnapshot on the next round.
+			n.needsSnapshot[peer] = true
+			n.mu.Unlock()
+			return
+		}
 
 		if newNext == n.nextIndex[peer] {
 			// No progress; retry on the next heartbeat instead of spinning.
@@ -762,6 +1010,7 @@ func (n *Node) becomeLeaderLocked() {
 	for _, peer := range n.otherPeersLocked() {
 		n.nextIndex[peer] = last + 1
 		n.matchIndex[peer] = 0
+		n.needsSnapshot[peer] = false
 	}
 
 	// A no-op entry in the new term lets the leader commit entries from

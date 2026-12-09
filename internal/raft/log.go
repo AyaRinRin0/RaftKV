@@ -112,8 +112,19 @@ func (l *Log) LastIndexForTerm(term int) int {
 	return 0
 }
 
+// InstallSnapshot resets the log to start after the snapshot. The caller is
+// responsible for having persisted the snapshot first.
+func (l *Log) InstallSnapshot(lastIncludedIndex, lastIncludedTerm int) {
+	if lastIncludedIndex <= l.baseIndex {
+		return
+	}
+	l.entries = nil
+	l.baseIndex = lastIncludedIndex
+	l.baseTerm = lastIncludedTerm
+}
+
 // Compact discards entries up to lastIncludedIndex and records the snapshot
-// boundary. Used from W5 onward.
+// boundary.
 func (l *Log) Compact(lastIncludedIndex, lastIncludedTerm int) {
 	if lastIncludedIndex <= l.baseIndex {
 		return
