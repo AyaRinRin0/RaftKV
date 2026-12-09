@@ -114,6 +114,24 @@ func TestPutHandler(t *testing.T) {
 	}
 }
 
+func TestPutKeyWithSlashHandler(t *testing.T) {
+	service := &fakeKV{putFunc: func(context.Context, string, string, string, uint64) (kv.Response, error) {
+		return kv.Response{OK: true, Index: 5}, nil
+	}}
+	handler := newHandler(fakeStatus{}, service)
+
+	request := httptest.NewRequest(http.MethodPut, "/kv/config/demo", strings.NewReader(`{"value":"v1"}`))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	if service.lastKey != "config/demo" {
+		t.Fatalf("key = %q, want config/demo", service.lastKey)
+	}
+}
+
 func TestGetHandler(t *testing.T) {
 	service := &fakeKV{getFunc: func(context.Context, string, string, uint64) (kv.Response, error) {
 		return kv.Response{OK: true, Found: true, Value: "se", Index: 8}, nil
@@ -256,5 +274,103 @@ func TestStatusHandler(t *testing.T) {
 	}
 	if body["leader"] != "n1" {
 		t.Fatalf("leader = %v, want n1", body["leader"])
+	}
+}
+
+func TestStatusIncludesLeaderAddr(t *testing.T) {
+	status := fakeStatus{st: raft.Status{ID: "n1", Role: "follower", LeaderID: "n2"}}
+	handler := newHandler(status, &fakeKV{})
+
+	request := httptest.NewRequest(http.MethodGet, "/status", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	body := decodeBody(t, recorder)
+	if body["leaderAddr"] != "127.0.0.1:8002" {
+		t.Fatalf("leaderAddr = %v, want 127.0.0.1:8002", body["leaderAddr"])
+	}
+}
+
+func TestStatusPeerHealth(t *testing.T) {
+	status := fakeStatus{st: raft.Status{
+		ID: "n1", LeaderID: "n2",
+		Peers: []raft.PeerStatus{
+			{ID: "n2", Reachable: true, Known: true},
+			{ID: "n3", Reachable: false, Known: true},
+		},
+	}}
+	handler := newHandler(status, &fakeKV{})
+
+	request := httptest.NewRequest(http.MethodGet, "/status", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	body := decodeBody(t, recorder)
+	peers, ok := body["peers"].([]any)
+	if !ok || len(peers) != 2 {
+		t.Fatalf("peers = %v", body["peers"])
+	}
+	first := peers[0].(map[string]any)
+	if first["id"] != "n2" || first["reachable"] != true || first["known"] != true {
+		t.Fatalf("first peer = %v", first)
+	}
+}
+
+func TestAdminKillHandler(t *testing.T) {
+	cfg := testConfig()
+	cfg.EnableAdmin = true
+	server := New(cfg, fakeStatus{}, &fakeKV{})
+	called := false
+	server.SetKillFunc(func() { called = true })
+	handler := server.Handler()
+
+	request := httptest.NewRequest(http.MethodPost, "/admin/kill", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if !called {
+		t.Fatal("kill callback was not invoked")
+	}
+}
+
+func TestAdminKillDisabled(t *testing.T) {
+	handler := newHandler(fakeStatus{}, &fakeKV{})
+	request := httptest.NewRequest(http.MethodPost, "/admin/kill", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 when admin is disabled", recorder.Code)
+	}
+}
+
+func TestConsoleIndexServed(t *testing.T) {
+	handler := newHandler(fakeStatus{}, &fakeKV{})
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), "RaftKV") {
+		t.Fatalf("index body does not look like the console: %q", recorder.Body.String())
+	}
+}
+
+func TestCORSPreflight(t *testing.T) {
+	handler := newHandler(fakeStatus{}, &fakeKV{})
+	request := httptest.NewRequest(http.MethodOptions, "/kv/x", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", recorder.Code)
+	}
+	if recorder.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatal("missing CORS allow-origin header")
 	}
 }

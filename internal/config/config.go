@@ -74,9 +74,8 @@ func (c *Config) Validate() error {
 		seen[p.ID] = true
 		if p.ID == c.ID {
 			selfFound = true
-			if p.HTTPAddr != c.HTTPAddr || p.RPCAddr != c.RPCAddr {
-				return fmt.Errorf("peer %q addresses do not match this node's addresses", c.ID)
-			}
+			// The advertised address in peers may differ from the bind address
+			// (for example 0.0.0.0 inside Docker vs localhost for clients).
 		}
 	}
 	if !selfFound {

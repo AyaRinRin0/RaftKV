@@ -1,0 +1,9 @@
+.git
+.gitignore
+.claude
+bin
+data
+docs
+*.log
+*.test
+coverage.out

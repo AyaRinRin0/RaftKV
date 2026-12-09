@@ -1,7 +1,9 @@
 GO ?= go
 BIN := bin/raftkv
+COMPOSE ?= docker compose
+COMPOSE_FILE := deploy/docker-compose.yml
 
-.PHONY: build test race fmt vet run clean start stop reset
+.PHONY: build test race fmt vet run clean start stop reset up down docker-reset demo
 
 build:
 	$(GO) build -o $(BIN) ./cmd/raftkv
@@ -19,7 +21,7 @@ vet:
 	$(GO) vet ./...
 
 run: build
-	./$(BIN) -config configs/node1.json
+	./$(BIN) -config configs/node1.json -enable-admin
 
 start:
 	./scripts/start_cluster.sh
@@ -29,6 +31,18 @@ stop:
 
 reset:
 	./scripts/reset.sh
+
+up:
+	$(COMPOSE) -f $(COMPOSE_FILE) up -d --build
+
+down:
+	$(COMPOSE) -f $(COMPOSE_FILE) down
+
+docker-reset:
+	$(COMPOSE) -f $(COMPOSE_FILE) down -v
+
+demo:
+	./scripts/demo.sh
 
 clean:
 	rm -rf bin data

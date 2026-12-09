@@ -14,7 +14,7 @@ mkdir -p data
 
 pids=()
 for n in 1 2 3; do
-  ./bin/raftkv -config "configs/node${n}.json" > "data/node${n}.log" 2>&1 &
+  ./bin/raftkv -config "configs/node${n}.json" -enable-admin > "data/node${n}.log" 2>&1 &
   pids+=("$!")
 done
 printf '%s\n' "${pids[@]}" > data/pids

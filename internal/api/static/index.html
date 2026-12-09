@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RaftKV 控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>RaftKV</h1>
+      <p class="sub">基于 Raft 的分布式 Key-Value 控制台</p>
+    </div>
+    <div id="nodeBadge" class="badge">连接中…</div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <h2>集群状态</h2>
+      <div class="status-grid">
+        <div><span>节点</span><strong id="stNode">-</strong></div>
+        <div><span>角色</span><strong id="stRole">-</strong></div>
+        <div><span>任期</span><strong id="stTerm">-</strong></div>
+        <div><span>Leader</span><strong id="stLeader">-</strong></div>
+        <div><span>Commit Index</span><strong id="stCommit">-</strong></div>
+        <div><span>Last Log</span><strong id="stLastLog">-</strong></div>
+        <div><span>Base Index</span><strong id="stBase">-</strong></div>
+        <div><span>Snapshot</span><strong id="stSnapshot">-</strong></div>
+      </div>
+      <p class="hint" id="leaderHint"></p>
+      <div class="peers" id="peers"></div>
+    </section>
+
+    <section class="panel">
+      <h2>数据管理</h2>
+      <div class="row">
+        <input id="prefix" placeholder="前缀过滤（可空）">
+        <button id="refresh" class="secondary">刷新 key 列表</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Key</th><th>操作</th></tr>
+        </thead>
+        <tbody id="keys"></tbody>
+      </table>
+      <div class="row">
+        <input id="key" placeholder="key">
+        <input id="value" placeholder="value">
+        <button id="save">写入</button>
+      </div>
+      <p class="hint">点击 key 可读取当前值。写请求发到任意节点；非 Leader 会自动重定向。</p>
+    </section>
+
+    <section class="panel danger">
+      <h2>故障演示</h2>
+      <p class="hint">建议从 Follower 页面操作。Leader 停止后集群会自动选举新 Leader。</p>
+      <button id="killLeader" class="danger-btn">终止当前 Leader</button>
+    </section>
+
+    <section class="panel">
+      <h2>日志</h2>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

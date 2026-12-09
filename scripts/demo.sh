@@ -1,9 +1,38 @@
 #!/usr/bin/env bash
-# 演示脚本占位：W8（12/22 前后）补齐完整演示流程。
+# 启动 Docker Compose 集群并给出控制台入口。
 set -euo pipefail
 
-echo "demo.sh 将在 I4（12/22 前后）实现："
-echo "  1. make up 启动 3 节点集群"
-echo "  2. 控制台写入/读取 key"
-echo "  3. 杀 Leader，观察自动切换"
-echo "  4. 配置中心示例持续读取"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "未找到 docker，请先安装 Docker 与 Compose 插件。" >&2
+  exit 1
+fi
+
+make up
+
+echo "等待集群就绪..."
+for _ in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:8001/healthz >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+sleep 1
+echo
+for port in 8001 8002 8003; do
+  echo -n "node on ${port}: "
+  curl -fsS "http://127.0.0.1:${port}/status" || true
+  echo
+done
+
+cat <<'EOF'
+
+控制台：http://127.0.0.1:8001/
+建议从 Follower 页面点击“终止当前 Leader”观察自动切换。
+重新启动被终止的节点：docker compose -f deploy/docker-compose.yml start n2
+停止集群：make down
+清理数据：make docker-reset
+EOF

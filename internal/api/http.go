@@ -4,11 +4,13 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +20,9 @@ import (
 	"raftkv/internal/kv"
 	"raftkv/internal/raft"
 )
+
+//go:embed static
+var staticFiles embed.FS
 
 const (
 	clientIDHeader  = "X-Client-ID"
@@ -45,6 +50,7 @@ type Server struct {
 	cfg     *config.Config
 	status  StatusSource
 	service KVService
+	kill    func()
 }
 
 // New creates an API server for the given node config, Raft status source and
@@ -53,6 +59,10 @@ func New(cfg *config.Config, status StatusSource, service KVService) *Server {
 	return &Server{cfg: cfg, status: status, service: service}
 }
 
+// SetKillFunc installs the callback used by POST /admin/kill. Without it the
+// endpoint returns 503 even when admin mode is enabled.
+func (s *Server) SetKillFunc(kill func()) { s.kill = kill }
+
 // Handler returns the HTTP router.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -60,14 +70,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /status", s.handleStatus)
 
 	mux.HandleFunc("GET /kv", s.handleList)
-	mux.HandleFunc("GET /kv/{key}", s.handleGet)
-	mux.HandleFunc("PUT /kv/{key}", s.handlePut)
-	mux.HandleFunc("DELETE /kv/{key}", s.handleDelete)
+	mux.HandleFunc("GET /kv/{key...}", s.handleGet)
+	mux.HandleFunc("PUT /kv/{key...}", s.handlePut)
+	mux.HandleFunc("DELETE /kv/{key...}", s.handleDelete)
 
-	// Admin endpoints are wired in W8 behind --enable-admin.
-	mux.HandleFunc("POST /admin/kill", s.handleNotImplemented)
-	mux.HandleFunc("POST /admin/partition", s.handleNotImplemented)
-	return mux
+	if staticRoot, err := fs.Sub(staticFiles, "static"); err == nil {
+		mux.Handle("GET /", http.FileServer(http.FS(staticRoot)))
+	}
+
+	// Keep disabled admin routes invisible without shadowing the console.
+	for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {
+		mux.HandleFunc(method+" /admin/", http.NotFound)
+	}
+	if s.cfg.EnableAdmin {
+		mux.HandleFunc("POST /admin/kill", s.handleKill)
+		mux.HandleFunc("POST /admin/partition", s.handleNotImplemented)
+	}
+	return withCORS(mux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -77,18 +96,35 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 type peerStatus struct {
 	ID        string `json:"id"`
 	Reachable bool   `json:"reachable"`
+	Known     bool   `json:"known"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.status.Status()
 
 	peers := make([]peerStatus, 0, len(s.cfg.Peers)-1)
-	for _, p := range s.cfg.Peers {
-		if p.ID == s.cfg.ID {
-			continue
+	if len(st.Peers) > 0 {
+		for _, peer := range st.Peers {
+			peers = append(peers, peerStatus{
+				ID:        peer.ID,
+				Reachable: peer.Reachable,
+				Known:     peer.Known,
+			})
 		}
-		// Reachability is filled in once per-peer progress is tracked.
-		peers = append(peers, peerStatus{ID: p.ID})
+	} else {
+		for _, p := range s.cfg.Peers {
+			if p.ID == s.cfg.ID {
+				continue
+			}
+			peers = append(peers, peerStatus{ID: p.ID})
+		}
+	}
+
+	leaderAddr := ""
+	if st.LeaderID != "" && s.cfg != nil {
+		if peer, ok := s.cfg.PeerByID(st.LeaderID); ok {
+			leaderAddr = peer.HTTPAddr
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -102,6 +138,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"baseIndex":         st.BaseIndex,
 		"lastSnapshotIndex": st.LastSnapshotIndex,
 		"leader":            st.LeaderID,
+		"leaderAddr":        leaderAddr,
 		"peers":             peers,
 	})
 }
@@ -218,9 +255,38 @@ func (s *Server) writeServiceError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableAdmin || s.kill == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok": false, "error": "admin kill is not configured",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "message": "node is shutting down",
+	})
+	s.kill()
+}
+
 func (s *Server) handleNotImplemented(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotImplemented, map[string]any{
 		"ok": false, "error": "not implemented yet",
+	})
+}
+
+// withCORS allows the demo console to call a different node (for example a
+// follower redirecting a write to the leader). The console is a local demo
+// UI; production deployments should restrict origins.
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, DELETE, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Client-ID, X-Request-ID")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

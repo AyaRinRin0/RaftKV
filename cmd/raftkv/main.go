@@ -22,22 +22,26 @@ import (
 
 func main() {
 	configPath := flag.String("config", "configs/node1.json", "path to the node config file")
+	enableAdmin := flag.Bool("enable-admin", false, "enable /admin endpoints for demos")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})))
 
-	if err := run(*configPath); err != nil {
+	if err := run(*configPath, *enableAdmin); err != nil {
 		slog.Error("node exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(configPath string) error {
+func run(configPath string, enableAdmin bool) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
+	}
+	if enableAdmin {
+		cfg.EnableAdmin = true
 	}
 
 	logger := slog.With("node", cfg.ID)
@@ -82,9 +86,18 @@ func run(configPath string) error {
 	defer node.Shutdown()
 	logger.Info("raft node started", "rpc_addr", cfg.RPCAddr, "peers", len(peerIDs))
 
+	shutdownCh := make(chan struct{}, 1)
+	apiServer := api.New(cfg, node, kvServer)
+	apiServer.SetKillFunc(func() {
+		select {
+		case shutdownCh <- struct{}{}:
+		default:
+		}
+	})
+
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           api.New(cfg, node, kvServer).Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -105,6 +118,8 @@ func run(configPath string) error {
 		return fmt.Errorf("http server: %w", err)
 	case sig := <-sigCh:
 		logger.Info("shutting down", "signal", sig.String())
+	case <-shutdownCh:
+		logger.Info("shutting down", "reason", "admin kill")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -80,6 +80,13 @@ type Options struct {
 	Logger   *slog.Logger
 }
 
+// PeerStatus is this node's local view of another member's health.
+type PeerStatus struct {
+	ID        string
+	Reachable bool
+	Known     bool
+}
+
 // Status is a thread-safe snapshot for /status.
 type Status struct {
 	ID                string
@@ -92,6 +99,7 @@ type Status struct {
 	LastLogTerm       int
 	BaseIndex         int
 	LastSnapshotIndex int
+	Peers             []PeerStatus
 }
 
 // Node is one member of a Raft cluster.
@@ -123,6 +131,7 @@ type Node struct {
 	matchIndex    map[string]int
 	replicating   map[string]bool
 	needsSnapshot map[string]bool
+	lastContact   map[string]time.Time
 
 	applyCh     chan transport.LogEntry
 	applyNotify chan struct{}
@@ -253,6 +262,7 @@ func NewNode(opts Options) (*Node, error) {
 		matchIndex:        make(map[string]int, len(opts.Peers)),
 		replicating:       make(map[string]bool, len(opts.Peers)),
 		needsSnapshot:     make(map[string]bool, len(opts.Peers)),
+		lastContact:       make(map[string]time.Time, len(opts.Peers)),
 		applyCh:           make(chan transport.LogEntry, 256),
 		applyNotify:       make(chan struct{}, 1),
 		replicateCh:       make(chan struct{}, 1),
@@ -316,6 +326,7 @@ func (n *Node) Status() Status {
 		LastLogTerm:       n.log.LastTerm(),
 		BaseIndex:         n.log.BaseIndex(),
 		LastSnapshotIndex: n.lastSnapshotIndex,
+		Peers:             n.peerStatusesLocked(),
 	}
 }
 
@@ -397,6 +408,7 @@ func (n *Node) AppendEntries(args transport.AppendEntriesArgs) transport.AppendE
 	n.role = Follower
 	n.leaderID = args.LeaderID
 	n.votesGranted = 0
+	n.markContactLocked(args.LeaderID)
 	n.resetElectionDeadlineLocked()
 	n.signalReset()
 
@@ -529,6 +541,7 @@ func (n *Node) InstallSnapshot(args transport.InstallSnapshotArgs) transport.Ins
 	n.role = Follower
 	n.leaderID = args.LeaderID
 	n.votesGranted = 0
+	n.markContactLocked(args.LeaderID)
 	n.resetElectionDeadlineLocked()
 	n.signalReset()
 
@@ -889,6 +902,7 @@ func (n *Node) replicateToPeer(peer string) {
 			}
 
 			n.mu.Lock()
+			n.markContactLocked(peer)
 			if reply.Term > n.currentTerm {
 				n.stepDownLocked(reply.Term, "")
 				n.mu.Unlock()
@@ -934,6 +948,7 @@ func (n *Node) replicateToPeer(peer string) {
 		}
 
 		n.mu.Lock()
+		n.markContactLocked(peer)
 		if reply.Term > n.currentTerm {
 			n.stepDownLocked(reply.Term, "")
 			n.mu.Unlock()
@@ -1133,6 +1148,31 @@ func (n *Node) otherPeersLocked() []string {
 
 func (n *Node) lastLogTermIndexLocked() (lastTerm, lastIndex int) {
 	return n.log.LastTerm(), n.log.LastIndex()
+}
+
+func (n *Node) markContactLocked(peer string) {
+	if peer == "" || peer == n.id {
+		return
+	}
+	n.lastContact[peer] = time.Now()
+}
+
+func (n *Node) peerStatusesLocked() []PeerStatus {
+	now := time.Now()
+	ttl := 3 * n.heartbeatInterval
+	peers := make([]PeerStatus, 0, len(n.peers)-1)
+	for _, peer := range n.peers {
+		if peer == n.id {
+			continue
+		}
+		last, known := n.lastContact[peer]
+		peers = append(peers, PeerStatus{
+			ID:        peer,
+			Known:     known,
+			Reachable: known && now.Sub(last) <= ttl,
+		})
+	}
+	return peers
 }
 
 func contains(values []string, target string) bool {

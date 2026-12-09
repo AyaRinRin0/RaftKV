@@ -1,0 +1,55 @@
+x-raftkv: &raftkv
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: raftkv:local
+  restart: "no"
+  stop_grace_period: 5s
+
+services:
+  n1:
+    <<: *raftkv
+    command: ["-config", "/configs/node1.json", "-enable-admin"]
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - ./configs:/configs:ro
+      - n1-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8001/healthz"]
+      interval: 2s
+      timeout: 1s
+      retries: 30
+
+  n2:
+    <<: *raftkv
+    command: ["-config", "/configs/node2.json", "-enable-admin"]
+    ports:
+      - "127.0.0.1:8002:8002"
+    volumes:
+      - ./configs:/configs:ro
+      - n2-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8002/healthz"]
+      interval: 2s
+      timeout: 1s
+      retries: 30
+
+  n3:
+    <<: *raftkv
+    command: ["-config", "/configs/node3.json", "-enable-admin"]
+    ports:
+      - "127.0.0.1:8003:8003"
+    volumes:
+      - ./configs:/configs:ro
+      - n3-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8003/healthz"]
+      interval: 2s
+      timeout: 1s
+      retries: 30
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:

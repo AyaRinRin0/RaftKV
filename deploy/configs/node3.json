@@ -1,0 +1,12 @@
+{
+  "id": "n3",
+  "http_addr": "0.0.0.0:8003",
+  "rpc_addr": "0.0.0.0:9003",
+  "data_dir": "/data/n3",
+  "enable_admin": true,
+  "peers": [
+    { "id": "n1", "http_addr": "localhost:8001", "rpc_addr": "n1:9001" },
+    { "id": "n2", "http_addr": "localhost:8002", "rpc_addr": "n2:9002" },
+    { "id": "n3", "http_addr": "localhost:8003", "rpc_addr": "n3:9003" }
+  ]
+}
