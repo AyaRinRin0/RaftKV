@@ -164,6 +164,10 @@ func NewNode(opts Options) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raft: load persistent state: %w", err)
 	}
+	entries, err := opts.Storage.LoadLog()
+	if err != nil {
+		return nil, fmt.Errorf("raft: load persistent log: %w", err)
+	}
 
 	return &Node{
 		id:                opts.ID,
@@ -174,6 +178,7 @@ func NewNode(opts Options) (*Node, error) {
 		currentTerm:       state.CurrentTerm,
 		votedFor:          state.VotedFor,
 		role:              Follower,
+		log:               Log{entries: entries},
 		electionMin:       electMin,
 		electionMax:       electMax,
 		heartbeatInterval: heartbeat,
@@ -207,10 +212,16 @@ func (n *Node) Start() {
 	go n.applyLoop()
 }
 
-// Shutdown stops all background loops. It is safe to call more than once.
+// Shutdown stops all background loops and closes the storage. It is safe to
+// call more than once.
 func (n *Node) Shutdown() {
 	n.stopOnce.Do(func() { close(n.stopCh) })
 	n.wg.Wait()
+	if closer, ok := n.storage.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			n.logger.Warn("close storage", "err", err)
+		}
+	}
 }
 
 // ApplyCh yields committed entries in index order. Consumers must keep reading;
@@ -249,6 +260,10 @@ func (n *Node) Propose(command []byte) (index, term int, err error) {
 		Term:    term,
 		Index:   index,
 		Command: append([]byte(nil), command...),
+	}
+	if err := n.storage.AppendLog(entry); err != nil {
+		n.logger.Error("persist proposed entry", "index", index, "err", err)
+		return 0, 0, fmt.Errorf("raft: persist entry %d: %w", index, err)
 	}
 	n.log.Append(entry)
 	n.advanceCommitLocked()
@@ -330,28 +345,8 @@ func (n *Node) AppendEntries(args transport.AppendEntriesArgs) transport.AppendE
 	}
 	// If PrevLogIndex < BaseIndex the prefix is covered by a snapshot; accept.
 
-	for _, entry := range args.Entries {
-		if entry.Index <= n.log.BaseIndex() {
-			continue
-		}
-		if entry.Index <= n.log.LastIndex() {
-			if n.log.Term(entry.Index) == entry.Term {
-				continue
-			}
-			// Never truncate committed entries; a conflicting committed entry
-			// would indicate a Raft safety violation.
-			if entry.Index <= n.commitIndex {
-				n.logger.Error("refusing to truncate committed entry",
-					"index", entry.Index, "commitIndex", n.commitIndex)
-				return transport.AppendEntriesReply{Term: n.currentTerm, Success: false}
-			}
-			n.log.TruncateFrom(entry.Index)
-		}
-		if entry.Index != n.log.LastIndex()+1 {
-			// Entries must be contiguous; stop at the first gap.
-			break
-		}
-		n.log.Append(entry)
+	if !n.appendEntriesLocked(args) {
+		return transport.AppendEntriesReply{Term: n.currentTerm, Success: false}
 	}
 
 	if args.LeaderCommit > n.commitIndex {
@@ -369,6 +364,76 @@ func (n *Node) AppendEntries(args transport.AppendEntriesArgs) transport.AppendE
 	}
 
 	return transport.AppendEntriesReply{Term: n.currentTerm, Success: true}
+}
+
+// appendEntriesLocked merges the leader's entries into the log. Entries are
+// persisted before the in-memory log changes, so a crash never acknowledges an
+// entry that is missing from the WAL.
+func (n *Node) appendEntriesLocked(args transport.AppendEntriesArgs) bool {
+	lastIndex := n.log.LastIndex()
+	truncateAt := 0
+	appendFrom := -1
+
+	for i, entry := range args.Entries {
+		if entry.Index <= n.log.BaseIndex() {
+			continue
+		}
+		if entry.Index <= lastIndex {
+			if n.log.Term(entry.Index) == entry.Term {
+				continue
+			}
+			// Never truncate committed entries; a conflicting committed entry
+			// would indicate a Raft safety violation.
+			if entry.Index <= n.commitIndex {
+				n.logger.Error("refusing to truncate committed entry",
+					"index", entry.Index, "commitIndex", n.commitIndex)
+				return false
+			}
+			truncateAt = entry.Index
+			appendFrom = i
+			break
+		}
+		if entry.Index == lastIndex+1 {
+			appendFrom = i
+		}
+		break
+	}
+
+	if appendFrom < 0 {
+		return true
+	}
+
+	expected := args.Entries[appendFrom].Index
+	newEntries := make([]transport.LogEntry, 0, len(args.Entries)-appendFrom)
+	for _, entry := range args.Entries[appendFrom:] {
+		if entry.Index != expected {
+			break
+		}
+		newEntries = append(newEntries, entry)
+		expected++
+	}
+	if len(newEntries) == 0 {
+		return true
+	}
+
+	if truncateAt > 0 {
+		if err := n.storage.TruncateLog(truncateAt); err != nil {
+			n.logger.Error("truncate persistent log", "index", truncateAt, "err", err)
+			return false
+		}
+	}
+	if err := n.storage.AppendLog(newEntries...); err != nil {
+		n.logger.Error("persist appended entries", "from", newEntries[0].Index, "err", err)
+		return false
+	}
+
+	if truncateAt > 0 {
+		n.log.TruncateFrom(truncateAt)
+	}
+	for _, entry := range newEntries {
+		n.log.Append(entry)
+	}
+	return true
 }
 
 // InstallSnapshot is a placeholder until W5; it still maintains leader liveness.
@@ -701,7 +766,13 @@ func (n *Node) becomeLeaderLocked() {
 
 	// A no-op entry in the new term lets the leader commit entries from
 	// previous terms as soon as it reaches a majority.
-	n.log.Append(transport.LogEntry{Term: n.currentTerm, Index: last + 1})
+	noop := transport.LogEntry{Term: n.currentTerm, Index: last + 1}
+	if err := n.storage.AppendLog(noop); err != nil {
+		n.logger.Error("persist leader no-op", "index", noop.Index, "err", err)
+		n.stepDownLocked(n.currentTerm, "")
+		return
+	}
+	n.log.Append(noop)
 	n.advanceCommitLocked()
 
 	n.logger.Info("became leader", "term", n.currentTerm, "lastLogIndex", n.log.LastIndex())

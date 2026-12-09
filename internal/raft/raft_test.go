@@ -179,6 +179,11 @@ func TestMinorityCannotElectLeader(t *testing.T) {
 
 func setLog(node *Node, entries ...transport.LogEntry) {
 	node.log = Log{}
+	if ms, ok := node.storage.(*MemoryStorage); ok {
+		ms.mu.Lock()
+		ms.log = append([]transport.LogEntry(nil), entries...)
+		ms.mu.Unlock()
+	}
 	for _, entry := range entries {
 		node.log.Append(entry)
 	}
@@ -334,7 +339,14 @@ func TestPersistentStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("stored votedFor = %q, want n1", stored.VotedFor)
 	}
 
-	restarted, err := NewNode(opts)
+	restartedStorage, err := NewFileStorage(dir)
+	if err != nil {
+		t.Fatalf("reopen storage: %v", err)
+	}
+	restartOpts := opts
+	restartOpts.Storage = restartedStorage
+
+	restarted, err := NewNode(restartOpts)
 	if err != nil {
 		t.Fatalf("NewNode after restart: %v", err)
 	}

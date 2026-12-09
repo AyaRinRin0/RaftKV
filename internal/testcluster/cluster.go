@@ -73,6 +73,17 @@ func (c *Cluster) Kill(id string) {
 	}
 }
 
+// Add registers a node under id, replacing an existing entry if present. Use
+// it to bring a restarted node back into the cluster.
+func (c *Cluster) Add(id string, node Node) {
+	_, existed := c.Nodes[id]
+	c.Nodes[id] = node
+	c.Net.Register(id, node)
+	if !existed {
+		c.ids = append(c.ids, id)
+	}
+}
+
 // Shutdown stops every remaining node and unregisters it from the network.
 func (c *Cluster) Shutdown() {
 	for _, id := range c.ids {

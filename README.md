@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-2026-12-09：W1 骨架、W2 Leader 选举与 W3 日志复制已完成。节点配置、net/rpc 传输、测试集群、随机超时选举、心跳、任期/投票持久化、AppendEntries、nextIndex/matchIndex 复制、冲突回退、commitIndex 推进、新 Leader no-op 与 Apply 通道均已实现。3 节点集群可自动选举，日志可复制到多数派并提交；`kill -9` Leader 后新 Leader 能继承日志并提交当前任期的 no-op。日志持久化（W4）与 KV API 尚未实现。
+2026-12-09：W1–W4 已完成。节点配置、net/rpc 传输、测试集群、随机超时选举、心跳、任期/投票持久化、日志复制、冲突回退、commitIndex 推进、新 Leader no-op、Apply 通道均已实现；日志使用"长度 + 负载 + CRC32"的 WAL 追加写并 fsync，启动时扫描并截断不完整尾部，冲突截断也会持久化。3 节点集群可自动选举与复制，`kill -9` Leader 后新 Leader 继承日志；崩溃节点重启后可从磁盘恢复日志并重新加入。快照（W5）与 KV API 尚未实现。
 
 进度与里程碑见 [项目进度计划](docs/项目进度计划.md)，需求与设计见 [项目规划书](docs/项目规划书.md)。
 
@@ -33,7 +33,8 @@ make build
 cmd/raftkv/          节点入口：加载配置、启动 HTTP 服务、优雅退出
 internal/config/     节点配置解析与校验
 internal/api/        HTTP 路由与占位接口
-internal/transport/  RPC 消息结构、Transport 接口、内存网络（测试用）
+internal/raft/       选举、日志复制、提交、WAL 持久化
+internal/transport/  RPC 消息结构、Transport 接口、内存网络（测试用）、net/rpc 传输
 internal/testcluster/ N 节点测试集群脚手架
 configs/             node1~node3 配置
 scripts/             启停与重置脚本
