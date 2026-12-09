@@ -5,11 +5,13 @@
 package raft
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"raftkv/internal/transport"
@@ -87,6 +89,22 @@ type PeerStatus struct {
 	Known     bool
 }
 
+// Metrics are process-local counters exposed by /metrics.
+type Metrics struct {
+	Elections          int64
+	LeaderChanges      int64
+	Snapshots          int64
+	InstallSnapshots   int64
+	AppendEntriesCalls int64
+}
+
+type readWaiter struct {
+	term  int
+	index int
+	acks  map[string]bool
+	ch    chan error
+}
+
 // Status is a thread-safe snapshot for /status.
 type Status struct {
 	ID                string
@@ -136,6 +154,10 @@ type Node struct {
 	applyCh     chan transport.LogEntry
 	applyNotify chan struct{}
 	replicateCh chan struct{}
+	appliedCh   chan struct{}
+
+	nextReadSeq uint64
+	readWaiters map[uint64]*readWaiter
 
 	stateMachine      StateMachine
 	snapshotThreshold int
@@ -151,6 +173,12 @@ type Node struct {
 	stopCh   chan struct{}
 	resetCh  chan struct{}
 	wg       sync.WaitGroup
+
+	elections          atomic.Int64
+	leaderChanges      atomic.Int64
+	snapshots          atomic.Int64
+	installSnapshots   atomic.Int64
+	appendEntriesCalls atomic.Int64
 }
 
 // NewNode loads persistent state and returns a follower node.
@@ -266,6 +294,8 @@ func NewNode(opts Options) (*Node, error) {
 		applyCh:           make(chan transport.LogEntry, 256),
 		applyNotify:       make(chan struct{}, 1),
 		replicateCh:       make(chan struct{}, 1),
+		appliedCh:         make(chan struct{}, 1),
+		readWaiters:       make(map[uint64]*readWaiter),
 		stateMachine:      opts.StateMachine,
 		snapshotThreshold: threshold,
 		publishApply:      opts.StateMachine == nil,
@@ -330,6 +360,17 @@ func (n *Node) Status() Status {
 	}
 }
 
+// Metrics returns process-local counters for /metrics.
+func (n *Node) Metrics() Metrics {
+	return Metrics{
+		Elections:          n.elections.Load(),
+		LeaderChanges:      n.leaderChanges.Load(),
+		Snapshots:          n.snapshots.Load(),
+		InstallSnapshots:   n.installSnapshots.Load(),
+		AppendEntriesCalls: n.appendEntriesCalls.Load(),
+	}
+}
+
 // Propose appends a command to the leader's log. It returns once the entry is
 // appended, not once committed; callers wait on ApplyCh for the result.
 func (n *Node) Propose(command []byte) (index, term int, err error) {
@@ -355,6 +396,184 @@ func (n *Node) Propose(command []byte) (index, term int, err error) {
 	n.advanceCommitLocked()
 	n.kickReplication()
 	return index, term, nil
+}
+
+// ReadIndex confirms leadership with a heartbeat majority and returns the
+// commit index captured at confirmation. Callers may read local state once it
+// has been applied up to that index.
+func (n *Node) ReadIndex(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	n.mu.Lock()
+	if n.role != Leader {
+		leaderID := n.leaderID
+		n.mu.Unlock()
+		return 0, &NotLeaderError{LeaderID: leaderID}
+	}
+	term := n.currentTerm
+	n.mu.Unlock()
+
+	// A new leader must first commit an entry in its own term so that its
+	// commitIndex includes all entries committed by previous leaders.
+	if err := n.waitTermCommit(ctx, term); err != nil {
+		return 0, err
+	}
+
+	n.mu.Lock()
+	if n.role != Leader || n.currentTerm != term {
+		leaderID := n.leaderID
+		n.mu.Unlock()
+		return 0, &NotLeaderError{LeaderID: leaderID}
+	}
+
+	index := n.commitIndex
+	seq := n.nextReadSeq
+	n.nextReadSeq++
+	waiter := &readWaiter{
+		term:  term,
+		index: index,
+		acks:  map[string]bool{n.id: true},
+		ch:    make(chan error, 1),
+	}
+	n.readWaiters[seq] = waiter
+
+	if len(waiter.acks) >= n.majorityLocked() {
+		delete(n.readWaiters, seq)
+		n.mu.Unlock()
+	} else {
+		peers := n.otherPeersLocked()
+		n.mu.Unlock()
+
+		for _, peer := range peers {
+			go n.confirmRead(peer, seq, term)
+		}
+
+		select {
+		case err := <-waiter.ch:
+			if err != nil {
+				return 0, err
+			}
+		case <-ctx.Done():
+			n.mu.Lock()
+			if n.readWaiters[seq] == waiter {
+				delete(n.readWaiters, seq)
+			}
+			n.mu.Unlock()
+			return 0, ctx.Err()
+		case <-n.stopCh:
+			return 0, errors.New("raft: node stopped")
+		}
+	}
+
+	if err := n.waitApplied(ctx, index, term); err != nil {
+		return 0, err
+	}
+	return index, nil
+}
+
+func (n *Node) confirmRead(peer string, seq uint64, term int) {
+	reply, err := n.transport.AppendEntries(peer, transport.AppendEntriesArgs{
+		Term:     term,
+		LeaderID: n.id,
+		ReadSeq:  seq,
+	})
+	if err != nil {
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if reply.Term > n.currentTerm {
+		n.stepDownLocked(reply.Term, "")
+		return
+	}
+	if reply.Term != term || reply.ReadSeq != seq {
+		return
+	}
+
+	waiter := n.readWaiters[seq]
+	if waiter == nil || waiter.term != term {
+		return
+	}
+	waiter.acks[peer] = true
+	if len(waiter.acks) >= n.majorityLocked() {
+		select {
+		case waiter.ch <- nil:
+		default:
+		}
+		delete(n.readWaiters, seq)
+	}
+}
+
+func (n *Node) waitTermCommit(ctx context.Context, term int) error {
+	for {
+		n.mu.Lock()
+		if n.role != Leader || n.currentTerm != term {
+			leaderID := n.leaderID
+			n.mu.Unlock()
+			return &NotLeaderError{LeaderID: leaderID}
+		}
+		if n.commitIndex > 0 && n.log.Term(n.commitIndex) == term {
+			n.mu.Unlock()
+			return nil
+		}
+		n.mu.Unlock()
+
+		select {
+		case <-n.applyNotify:
+		case <-time.After(5 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.stopCh:
+			return errors.New("raft: node stopped")
+		}
+	}
+}
+
+func (n *Node) waitApplied(ctx context.Context, index, term int) error {
+	for {
+		n.mu.Lock()
+		if n.role != Leader || n.currentTerm != term {
+			leaderID := n.leaderID
+			n.mu.Unlock()
+			return &NotLeaderError{LeaderID: leaderID}
+		}
+		applied := n.lastApplied
+		n.mu.Unlock()
+
+		if applied >= index {
+			return nil
+		}
+
+		select {
+		case <-n.appliedCh:
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.stopCh:
+			return errors.New("raft: node stopped")
+		}
+	}
+}
+
+func (n *Node) failReadWaitersLocked(err error) {
+	for seq, waiter := range n.readWaiters {
+		select {
+		case waiter.ch <- err:
+		default:
+		}
+		delete(n.readWaiters, seq)
+	}
+}
+
+func (n *Node) signalApplied() {
+	select {
+	case n.appliedCh <- struct{}{}:
+	default:
+	}
 }
 
 // RequestVote handles a vote request. It persists a granted vote before replying.
@@ -394,9 +613,11 @@ func (n *Node) RequestVote(args transport.RequestVoteArgs) transport.RequestVote
 
 // AppendEntries handles heartbeats and log replication. Any valid leader RPC
 // resets the election timer, even if the consistency check fails.
-func (n *Node) AppendEntries(args transport.AppendEntriesArgs) transport.AppendEntriesReply {
+func (n *Node) AppendEntries(args transport.AppendEntriesArgs) (reply transport.AppendEntriesReply) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	defer func() { reply.ReadSeq = args.ReadSeq }()
+	n.appendEntriesCalls.Add(1)
 
 	if args.Term < n.currentTerm {
 		return transport.AppendEntriesReply{Term: n.currentTerm, Success: false}
@@ -588,6 +809,7 @@ func (n *Node) InstallSnapshot(args transport.InstallSnapshotArgs) transport.Ins
 	n.lastSnapshotIndex = args.LastIncludedIndex
 	n.lastSnapshotTerm = args.LastIncludedTerm
 	n.snapshotData = append([]byte(nil), args.Data...)
+	n.installSnapshots.Add(1)
 	n.mu.Unlock()
 
 	n.logger.Info("installed snapshot",
@@ -676,6 +898,7 @@ func (n *Node) applyLoop() {
 		if !ok {
 			// The entry is covered by a snapshot; skip to the next index.
 			n.lastApplied = next
+			n.signalApplied()
 			n.mu.Unlock()
 			continue
 		}
@@ -704,6 +927,7 @@ func (n *Node) applyLoop() {
 		if n.lastApplied < entry.Index {
 			n.lastApplied = entry.Index
 		}
+		n.signalApplied()
 		trigger := n.stateMachine != nil &&
 			n.snapshotThreshold > 0 &&
 			n.lastApplied-n.lastSnapshotIndex >= n.snapshotThreshold
@@ -754,6 +978,7 @@ func (n *Node) takeSnapshot(index int) {
 	n.lastSnapshotIndex = index
 	n.lastSnapshotTerm = term
 	n.snapshotData = append([]byte(nil), data...)
+	n.snapshots.Add(1)
 	n.mu.Unlock()
 
 	n.logger.Info("created snapshot", "index", index, "term", term, "bytes", len(data))
@@ -771,6 +996,7 @@ func (n *Node) startElection() {
 	n.votedFor = n.id
 	n.leaderID = ""
 	n.votesGranted = 1
+	n.elections.Add(1)
 	n.resetElectionDeadlineLocked()
 	n.signalReset()
 
@@ -1020,6 +1246,7 @@ func (n *Node) becomeLeaderLocked() {
 	n.role = Leader
 	n.leaderID = n.id
 	n.votesGranted = 0
+	n.leaderChanges.Add(1)
 
 	last := n.log.LastIndex()
 	for _, peer := range n.otherPeersLocked() {
@@ -1094,6 +1321,7 @@ func (n *Node) stepDownLocked(term int, leaderID string) {
 	n.role = Follower
 	n.leaderID = leaderID
 	n.votesGranted = 0
+	n.failReadWaitersLocked(&NotLeaderError{LeaderID: leaderID})
 	n.resetElectionDeadlineLocked()
 	n.signalReset()
 

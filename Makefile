@@ -3,10 +3,11 @@ BIN := bin/raftkv
 COMPOSE ?= docker compose
 COMPOSE_FILE := deploy/docker-compose.yml
 
-.PHONY: build test race fmt vet run clean start stop reset up down docker-reset demo
+.PHONY: build test race fmt vet run clean start start5 stop reset up down docker-reset demo
 
 build:
 	$(GO) build -o $(BIN) ./cmd/raftkv
+	$(GO) build -o bin/raftkvctl ./cmd/raftkvctl
 
 test:
 	$(GO) test ./...
@@ -25,6 +26,9 @@ run: build
 
 start:
 	./scripts/start_cluster.sh
+
+start5:
+	./scripts/start_cluster5.sh
 
 stop:
 	./scripts/stop_cluster.sh

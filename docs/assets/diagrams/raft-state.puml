@@ -1,0 +1,17 @@
+@startuml
+title Raft 节点状态转换
+
+[*] --> Follower
+
+Follower --> Candidate : 选举超时\nterm 加一、投自己
+Candidate --> Candidate : 选举超时\n开始新一轮
+Candidate --> Follower : 发现更高任期\n或收到 Leader 心跳
+Candidate --> Leader : 获得多数派选票
+Leader --> Follower : 发现更高任期
+Leader --> Leader : 周期心跳 / 复制日志
+
+note right of Leader
+  新 Leader 追加 no-op，
+  用于提交此前任期的日志
+end note
+@enduml

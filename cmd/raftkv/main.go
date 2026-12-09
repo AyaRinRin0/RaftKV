@@ -23,25 +23,29 @@ import (
 func main() {
 	configPath := flag.String("config", "configs/node1.json", "path to the node config file")
 	enableAdmin := flag.Bool("enable-admin", false, "enable /admin endpoints for demos")
+	snapshotThreshold := flag.Int("snapshot-threshold", 0, "entries between snapshots; 0 uses config/default, <0 disables")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})))
 
-	if err := run(*configPath, *enableAdmin); err != nil {
+	if err := run(*configPath, *enableAdmin, *snapshotThreshold); err != nil {
 		slog.Error("node exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(configPath string, enableAdmin bool) error {
+func run(configPath string, enableAdmin bool, snapshotThreshold int) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
 	}
 	if enableAdmin {
 		cfg.EnableAdmin = true
+	}
+	if snapshotThreshold != 0 {
+		cfg.SnapshotThreshold = snapshotThreshold
 	}
 
 	logger := slog.With("node", cfg.ID)
@@ -68,6 +72,7 @@ func run(configPath string, enableAdmin bool) error {
 		Transport:         transport.NewRPCTransport(rpcAddrs, 500*time.Millisecond),
 		Storage:           storage,
 		StateMachine:      kvServer,
+		SnapshotThreshold: cfg.SnapshotThreshold,
 		RandSeed:          time.Now().UnixNano(),
 		HeartbeatInterval: 100 * time.Millisecond,
 	})

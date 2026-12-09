@@ -1,0 +1,38 @@
+@startuml
+title RaftKV 总体架构
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+
+package "客户端层" {
+  [curl / 控制台 / 配置示例]
+}
+
+package "KV 服务层（每节点）" {
+  [HTTP API]
+  [会话去重]
+  [线性一致读]
+  [Leader 重定向]
+}
+
+package "Raft 共识层（每节点）" {
+  [选举]
+  [日志复制]
+  [提交规则]
+  [WAL 持久化]
+  [快照 / InstallSnapshot]
+}
+
+database "WAL / 快照文件" as Disk
+database "状态机：KV + 会话表" as State
+
+[curl / 控制台 / 配置示例] --> [HTTP API] : HTTP/JSON
+[HTTP API] --> [会话去重]
+[HTTP API] --> [线性一致读]
+[HTTP API] --> [Leader 重定向]
+[会话去重] --> [日志复制] : Propose / Apply
+[选举] --> [日志复制]
+[日志复制] --> [提交规则]
+[WAL 持久化] --> Disk
+[快照 / InstallSnapshot] --> Disk
+[提交规则] --> State
+@enduml

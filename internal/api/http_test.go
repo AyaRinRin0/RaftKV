@@ -291,6 +291,54 @@ func TestStatusIncludesLeaderAddr(t *testing.T) {
 	}
 }
 
+type metricsStatus struct {
+	fakeStatus
+	metrics raft.Metrics
+}
+
+func (m metricsStatus) Metrics() raft.Metrics { return m.metrics }
+
+type metricsKV struct {
+	*fakeKV
+	metrics kv.Metrics
+}
+
+func (m metricsKV) Metrics() kv.Metrics { return m.metrics }
+
+func TestMetricsHandler(t *testing.T) {
+	status := metricsStatus{
+		fakeStatus: fakeStatus{st: raft.Status{
+			ID: "n1", Role: "leader", Term: 5, CommitIndex: 9, LastApplied: 9,
+			Peers: []raft.PeerStatus{{ID: "n2", Reachable: true, Known: true}},
+		}},
+		metrics: raft.Metrics{Elections: 2, LeaderChanges: 1, Snapshots: 3},
+	}
+	service := metricsKV{fakeKV: &fakeKV{}, metrics: kv.Metrics{Puts: 10, Gets: 4, DedupHits: 2}}
+
+	handler := newHandler(status, service)
+	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	body := recorder.Body.String()
+	for _, want := range []string{
+		"raftkv_raft_term 5",
+		"raftkv_raft_role{role=\"leader\"} 1",
+		"raftkv_raft_commit_index 9",
+		"raftkv_peer_reachable{peer=\"n2\"} 1",
+		"raftkv_raft_elections_total 2",
+		"raftkv_kv_puts_total 10",
+		"raftkv_kv_dedup_hits_total 2",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics body missing %q:\n%s", want, body)
+		}
+	}
+}
+
 func TestStatusPeerHealth(t *testing.T) {
 	status := fakeStatus{st: raft.Status{
 		ID: "n1", LeaderID: "n2",

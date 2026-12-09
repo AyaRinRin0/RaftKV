@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"raftkv/internal/raft"
 )
@@ -48,6 +49,15 @@ type appliedResult struct {
 	Response  Response
 }
 
+// Metrics are process-local counters exposed by /metrics.
+type Metrics struct {
+	Puts        int64
+	Gets        int64
+	Deletes     int64
+	DedupHits   int64
+	ApplyErrors int64
+}
+
 // Server is both the KV state machine and the client-facing service. It is
 // passed to raft.NewNode as the StateMachine, then wired back to the node with
 // SetNode before Start.
@@ -60,6 +70,12 @@ type Server struct {
 	sessions map[string]session
 	waiters  map[int]chan appliedResult
 	results  map[int]appliedResult
+
+	puts        atomic.Int64
+	gets        atomic.Int64
+	deletes     atomic.Int64
+	dedupHits   atomic.Int64
+	applyErrors atomic.Int64
 }
 
 // NewServer returns an empty KV service.
@@ -76,6 +92,17 @@ func NewServer() *Server {
 // SetNode wires the Raft node used for proposals. Call it once before Start.
 func (s *Server) SetNode(node *raft.Node) { s.node = node }
 
+// Metrics returns process-local counters for /metrics.
+func (s *Server) Metrics() Metrics {
+	return Metrics{
+		Puts:        s.puts.Load(),
+		Gets:        s.gets.Load(),
+		Deletes:     s.deletes.Load(),
+		DedupHits:   s.dedupHits.Load(),
+		ApplyErrors: s.applyErrors.Load(),
+	}
+}
+
 // Put writes or overwrites key.
 func (s *Server) Put(ctx context.Context, key, value, clientID string, requestID uint64) (Response, error) {
 	if key == "" {
@@ -86,14 +113,28 @@ func (s *Server) Put(ctx context.Context, key, value, clientID string, requestID
 	})
 }
 
-// Get reads key through the Raft log for a linearizable result.
+// Get reads key through ReadIndex, then reads the locally applied state at a
+// point at least as new as the confirmed commit index. It does not write a log
+// entry, so polling reads no longer grow the log.
 func (s *Server) Get(ctx context.Context, key, clientID string, requestID uint64) (Response, error) {
 	if key == "" {
 		return Response{}, ErrInvalidKey
 	}
-	return s.propose(ctx, Command{
-		Op: "get", Key: key, ClientID: clientID, RequestID: requestID,
-	})
+	if s.node == nil {
+		return Response{}, ErrNoNode
+	}
+
+	index, err := s.node.ReadIndex(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+
+	s.mu.Lock()
+	value, found := s.data[key]
+	s.mu.Unlock()
+
+	s.gets.Add(1)
+	return Response{OK: true, Value: value, Found: found, Index: index}, nil
 }
 
 // Delete removes key. Deleting a missing key succeeds.

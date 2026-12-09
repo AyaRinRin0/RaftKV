@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -308,6 +309,25 @@ func TestAppendEntriesDoesNotTruncateMatchingEntries(t *testing.T) {
 	}
 	if node.log.LastIndex() != 2 || node.log.Term(2) != 1 {
 		t.Fatalf("matching entry was disturbed: last=%d term(2)=%d", node.log.LastIndex(), node.log.Term(2))
+	}
+}
+
+func TestReadIndexRequiresQuorum(t *testing.T) {
+	c := newTestCluster(t, 3)
+	defer c.Shutdown()
+
+	leader := waitForLeader(t, c)
+	node := c.Nodes[leader].(*Node)
+	for _, id := range c.IDs() {
+		if id != leader {
+			c.Net.BlockBoth(leader, id)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := node.ReadIndex(ctx); err == nil {
+		t.Fatal("ReadIndex succeeded without a quorum")
 	}
 }
 

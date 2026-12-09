@@ -42,6 +42,7 @@ func (s *Server) Apply(entry transport.LogEntry) {
 func (s *Server) applyLocked(index int, cmd Command) Response {
 	if cmd.ClientID != "" && cmd.RequestID != 0 {
 		if cached, ok := s.lookupSessionLocked(cmd.ClientID, cmd.RequestID); ok {
+			s.dedupHits.Add(1)
 			return cached
 		}
 	}
@@ -49,14 +50,18 @@ func (s *Server) applyLocked(index int, cmd Command) Response {
 	response := Response{OK: true, Index: index}
 	switch cmd.Op {
 	case "put":
+		s.puts.Add(1)
 		s.data[cmd.Key] = cmd.Value
 	case "get":
+		s.gets.Add(1)
 		value, found := s.data[cmd.Key]
 		response.Value = value
 		response.Found = found
 	case "delete":
+		s.deletes.Add(1)
 		delete(s.data, cmd.Key)
 	default:
+		s.applyErrors.Add(1)
 		response.OK = false
 		response.Error = "unknown op"
 	}

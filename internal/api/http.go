@@ -68,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	mux.HandleFunc("GET /kv", s.handleList)
 	mux.HandleFunc("GET /kv/{key...}", s.handleGet)
@@ -253,6 +254,99 @@ func (s *Server) writeServiceError(w http.ResponseWriter, err error) {
 	default:
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "internal error"})
 	}
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	st := s.status.Status()
+	var b strings.Builder
+
+	help := func(name, description, kind string) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", name, description, name, kind)
+	}
+
+	help("raftkv_raft_term", "Current Raft term", "gauge")
+	fmt.Fprintf(&b, "raftkv_raft_term %d\n", st.Term)
+
+	help("raftkv_raft_role", "Current Raft role (1 for the active role)", "gauge")
+	for _, role := range []string{"follower", "candidate", "leader"} {
+		value := 0
+		if st.Role == role {
+			value = 1
+		}
+		fmt.Fprintf(&b, "raftkv_raft_role{role=%q} %d\n", role, value)
+	}
+
+	gauges := []struct {
+		name  string
+		help  string
+		value int
+	}{
+		{"raftkv_raft_commit_index", "Committed log index", st.CommitIndex},
+		{"raftkv_raft_last_applied", "Last applied log index", st.LastApplied},
+		{"raftkv_raft_last_log_index", "Last log index", st.LastLogIndex},
+		{"raftkv_raft_base_index", "Snapshot base index", st.BaseIndex},
+		{"raftkv_raft_snapshot_index", "Last snapshot index", st.LastSnapshotIndex},
+	}
+	for _, gauge := range gauges {
+		help(gauge.name, gauge.help, "gauge")
+		fmt.Fprintf(&b, "%s %d\n", gauge.name, gauge.value)
+	}
+
+	help("raftkv_peer_reachable", "Whether the peer was recently heard from", "gauge")
+	help("raftkv_peer_known", "Whether this node has any contact with the peer", "gauge")
+	for _, peer := range st.Peers {
+		reachable, known := 0, 0
+		if peer.Reachable {
+			reachable = 1
+		}
+		if peer.Known {
+			known = 1
+		}
+		fmt.Fprintf(&b, "raftkv_peer_reachable{peer=%q} %d\n", peer.ID, reachable)
+		fmt.Fprintf(&b, "raftkv_peer_known{peer=%q} %d\n", peer.ID, known)
+	}
+
+	if metrics, ok := s.status.(interface{ Metrics() raft.Metrics }); ok {
+		m := metrics.Metrics()
+		counters := []struct {
+			name  string
+			help  string
+			value int64
+		}{
+			{"raftkv_raft_elections_total", "Elections started", m.Elections},
+			{"raftkv_raft_leader_changes_total", "Times this node became leader", m.LeaderChanges},
+			{"raftkv_raft_snapshots_total", "Snapshots created", m.Snapshots},
+			{"raftkv_raft_install_snapshots_total", "Snapshots installed", m.InstallSnapshots},
+			{"raftkv_raft_append_entries_total", "AppendEntries RPCs received", m.AppendEntriesCalls},
+		}
+		for _, counter := range counters {
+			help(counter.name, counter.help, "counter")
+			fmt.Fprintf(&b, "%s %d\n", counter.name, counter.value)
+		}
+	}
+
+	if metrics, ok := s.service.(interface{ Metrics() kv.Metrics }); ok {
+		m := metrics.Metrics()
+		counters := []struct {
+			name  string
+			help  string
+			value int64
+		}{
+			{"raftkv_kv_puts_total", "Applied put commands", m.Puts},
+			{"raftkv_kv_gets_total", "Applied get commands", m.Gets},
+			{"raftkv_kv_deletes_total", "Applied delete commands", m.Deletes},
+			{"raftkv_kv_dedup_hits_total", "Duplicate requests served from session cache", m.DedupHits},
+			{"raftkv_kv_apply_errors_total", "Commands rejected by the state machine", m.ApplyErrors},
+		}
+		for _, counter := range counters {
+			help(counter.name, counter.help, "counter")
+			fmt.Fprintf(&b, "%s %d\n", counter.name, counter.value)
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {

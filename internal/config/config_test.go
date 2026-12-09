@@ -18,6 +18,9 @@ func TestLoadShippedConfigs(t *testing.T) {
 			if len(cfg.Peers) != 3 {
 				t.Fatalf("peers = %d, want 3", len(cfg.Peers))
 			}
+			if cfg.SnapshotThreshold != 100 {
+				t.Fatalf("snapshot_threshold = %d, want 100", cfg.SnapshotThreshold)
+			}
 			self, ok := cfg.PeerByID(cfg.ID)
 			if !ok {
 				t.Fatalf("self %q not in peers", cfg.ID)
@@ -41,6 +44,26 @@ func TestLoadDeployConfigs(t *testing.T) {
 			}
 			if len(cfg.Peers) != 3 {
 				t.Fatalf("peers = %d, want 3", len(cfg.Peers))
+			}
+			if cfg.SnapshotThreshold != 100 {
+				t.Fatalf("snapshot_threshold = %d, want 100", cfg.SnapshotThreshold)
+			}
+		})
+	}
+}
+
+func TestLoadFiveNodeConfigs(t *testing.T) {
+	for _, name := range []string{"node1.json", "node2.json", "node3.json", "node4.json", "node5.json"} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(filepath.Join("..", "..", "configs5", name))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if len(cfg.Peers) != 5 {
+				t.Fatalf("peers = %d, want 5", len(cfg.Peers))
+			}
+			if cfg.SnapshotThreshold != 100 {
+				t.Fatalf("snapshot_threshold = %d, want 100", cfg.SnapshotThreshold)
 			}
 		})
 	}

@@ -142,6 +142,42 @@ func TestPutGetDeleteAndList(t *testing.T) {
 	}
 }
 
+func TestReadDoesNotAppendLog(t *testing.T) {
+	c, servers := newKVCluster(t, 3)
+	defer c.Shutdown()
+
+	leader := waitLeader(t, c)
+	server := servers[leader]
+
+	ctx, cancel := testCtx(t)
+	defer cancel()
+
+	if _, err := server.Put(ctx, "read-key", "v", "read-client", 1); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	leaderNode := c.Nodes[leader].(*raft.Node)
+	before := leaderNode.Status().LastLogIndex
+
+	for i := 0; i < 20; i++ {
+		result, err := server.Get(ctx, "read-key", "read-client", uint64(i+2))
+		if err != nil {
+			t.Fatalf("Get %d: %v", i, err)
+		}
+		if !result.Found || result.Value != "v" {
+			t.Fatalf("Get %d = %+v", i, result)
+		}
+	}
+
+	after := leaderNode.Status().LastLogIndex
+	if after != before {
+		t.Fatalf("reads appended log entries: before=%d after=%d", before, after)
+	}
+	if got := server.Metrics().Gets; got < 20 {
+		t.Fatalf("get metric = %d, want >= 20", got)
+	}
+}
+
 func TestFollowerReturnsLeaderHint(t *testing.T) {
 	c, servers := newKVCluster(t, 3)
 	defer c.Shutdown()

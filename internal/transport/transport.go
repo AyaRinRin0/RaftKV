@@ -33,6 +33,7 @@ type RequestVoteReply struct {
 }
 
 // AppendEntriesArgs is sent by the leader to replicate entries and heartbeat.
+// ReadSeq is used by ReadIndex to confirm leadership with a majority.
 type AppendEntriesArgs struct {
 	Term         int
 	LeaderID     string
@@ -40,15 +41,18 @@ type AppendEntriesArgs struct {
 	PrevLogTerm  int
 	Entries      []LogEntry
 	LeaderCommit int
+	ReadSeq      uint64
 }
 
 // AppendEntriesReply is the response to AppendEntries. ConflictTerm and
 // ConflictIndex let the leader skip a whole conflicting term on backtracking.
+// ReadSeq echoes the request field for ReadIndex confirmation.
 type AppendEntriesReply struct {
 	Term          int
 	Success       bool
 	ConflictTerm  int
 	ConflictIndex int
+	ReadSeq       uint64
 }
 
 // InstallSnapshotArgs carries a snapshot to a lagging follower.

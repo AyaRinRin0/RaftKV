@@ -4,6 +4,7 @@
   "rpc_addr": "127.0.0.1:9002",
   "data_dir": "data/n2",
   "enable_admin": false,
+  "snapshot_threshold": 100,
   "peers": [
     { "id": "n1", "http_addr": "127.0.0.1:8001", "rpc_addr": "127.0.0.1:9001" },
     { "id": "n2", "http_addr": "127.0.0.1:8002", "rpc_addr": "127.0.0.1:9002" },

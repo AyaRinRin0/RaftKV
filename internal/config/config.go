@@ -17,12 +17,13 @@ type Peer struct {
 
 // Config is the configuration of a single node.
 type Config struct {
-	ID          string `json:"id"`
-	HTTPAddr    string `json:"http_addr"`
-	RPCAddr     string `json:"rpc_addr"`
-	DataDir     string `json:"data_dir"`
-	Peers       []Peer `json:"peers"`
-	EnableAdmin bool   `json:"enable_admin"`
+	ID                string `json:"id"`
+	HTTPAddr          string `json:"http_addr"`
+	RPCAddr           string `json:"rpc_addr"`
+	DataDir           string `json:"data_dir"`
+	EnableAdmin       bool   `json:"enable_admin"`
+	SnapshotThreshold int    `json:"snapshot_threshold"`
+	Peers             []Peer `json:"peers"`
 }
 
 // Load reads a JSON config file, rejects unknown fields and validates it.

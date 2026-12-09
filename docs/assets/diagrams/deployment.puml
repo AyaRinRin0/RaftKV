@@ -1,0 +1,28 @@
+@startuml
+title 部署视图
+
+cloud "浏览器" as Browser
+cloud "配置中心示例" as Example
+
+node "宿主机 / Docker 网络" {
+  node "n1\nHTTP 8001\nRPC 9001" as n1
+  node "n2\nHTTP 8002\nRPC 9002" as n2
+  node "n3\nHTTP 8003\nRPC 9003" as n3
+  database "n1 数据卷" as d1
+  database "n2 数据卷" as d2
+  database "n3 数据卷" as d3
+}
+
+Browser --> n1 : HTTP
+Browser --> n2 : HTTP
+Browser --> n3 : HTTP
+Example --> n1 : HTTP /kv
+
+n1 <--> n2 : Raft RPC
+n2 <--> n3 : Raft RPC
+n1 <--> n3 : Raft RPC
+
+n1 --> d1
+n2 --> d2
+n3 --> d3
+@enduml

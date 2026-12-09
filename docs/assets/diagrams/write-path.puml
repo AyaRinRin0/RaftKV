@@ -1,0 +1,23 @@
+@startuml
+title 写请求时序
+
+actor Client
+participant "任意节点" as Any
+participant "Leader" as Leader
+participant "Follower" as Follower
+database "WAL" as WAL
+participant "KV 状态机" as State
+
+Client -> Any : PUT /kv/key
+Any --> Client : 503 not leader + leaderAddr
+Client -> Leader : PUT（复用 clientId/requestId）
+Leader -> Leader : 校验 + 会话去重
+Leader -> WAL : 追加日志 + fsync
+Leader -> Follower : AppendEntries
+Follower -> WAL : 追加日志 + fsync
+Follower --> Leader : success
+Leader -> Leader : 推进 commitIndex
+Leader -> State : Apply
+State --> Leader : 结果
+Leader --> Client : 200 {"ok":true,"index":N}
+@enduml

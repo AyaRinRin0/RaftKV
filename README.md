@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-2026-12-09：W1–W8 已完成。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，读写都经 Raft 日志提交，支持 `clientId + requestId` 会话去重和 Leader 重定向提示。测试覆盖 3/5 节点、故障切换、网络分区、丢包/延迟、随机杀节点、全集群重启、5000 次操作线性一致性检查与性能基线。W8 已提供 Docker Compose、Web 控制台、配置中心示例与一键演示脚本。
+2026-12-09：W1–W8 已完成，并补充工程增强。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，写请求经 Raft 日志提交，单键读通过 ReadIndex 确认多数派后本地读取，不写日志；支持 `clientId + requestId` 会话去重和 Leader 重定向提示。测试覆盖 3/5 节点、故障切换、网络分区、丢包/延迟、随机杀节点、全集群重启、5000 次操作线性一致性检查与性能基线。W8 提供 Docker Compose、Web 控制台、配置中心示例；扩展包括可配置快照阈值、`raftkvctl` 命令行客户端、`/metrics` 观测端点与 5 节点本地部署。
 
 测试与验收结果见 [测试报告](docs/测试报告.md)，问题定位见 [问题解决记录](docs/问题解决记录.md)，进度与里程碑见 [项目进度计划](docs/项目进度计划.md)。
 
@@ -46,14 +46,45 @@ curl http://127.0.0.1:8001/kv
 make stop
 ```
 
-`make start` 会以演示模式启动节点（启用 `/admin/kill`），只监听本机。单节点运行：
+`make start` 会以演示模式启动节点（启用 `/admin/kill`），只监听本机。5 节点本地集群：
+
+```bash
+make start5     # configs5/node1~5，HTTP 8001~8005
+make stop
+```
+
+单节点运行：
 
 ```bash
 make build
 ./bin/raftkv -config configs/node1.json -enable-admin
 ```
 
-重试去重使用请求头 `X-Client-ID` 与 `X-Request-ID`：客户端重试时必须复用同一组值，服务端在 Apply 阶段识别重复请求并返回首次结果。GET 单键是经 Raft 提交的线性一致读；`GET /kv` 列表读取本节点已应用状态，供控制台展示，不作为线性一致读验收项。key 支持 `/`，例如 `config/demo`。
+重试去重使用请求头 `X-Client-ID` 与 `X-Request-ID`：客户端重试时必须复用同一组值，服务端在 Apply 阶段识别重复请求并返回首次结果。GET 单键使用 ReadIndex：Leader 先通过一轮心跳确认多数派仍认可它，再等待状态机应用到位后本地读取，不追加日志；`GET /kv` 列表读取本节点已应用状态，供控制台展示，不作为线性一致读验收项。key 支持 `/`，例如 `config/demo`。
+
+## 命令行客户端
+
+`make build` 同时生成 `bin/raftkv` 与 `bin/raftkvctl`。客户端会跟随 `leaderAddr` 并尝试多个种子地址：
+
+```bash
+./bin/raftkvctl -addr http://127.0.0.1:8001 put course "software engineering"
+./bin/raftkvctl -addr http://127.0.0.1:8001 get course
+./bin/raftkvctl -addr http://127.0.0.1:8001 list
+./bin/raftkvctl -addr http://127.0.0.1:8001 del course
+./bin/raftkvctl -addr http://127.0.0.1:8001 status
+```
+
+`-addr` 可传逗号分隔的多个种子；`-client-id` 可固定客户端 ID，便于验证重试去重。
+
+## 快照与可观测性
+
+- 配置文件字段 `snapshot_threshold`（默认 1000，`<0` 关闭）；启动参数 `-snapshot-threshold` 可覆盖。
+- `/metrics` 输出 Prometheus 文本：任期、角色、commitIndex、日志/快照索引、peer 可达性、选举/快照/KV 计数器。
+- `/status` 与 `/metrics` 都可用于脚本或监控接入。
+
+```bash
+curl http://127.0.0.1:8001/metrics
+```
 
 ## 10 分钟快速上手
 
@@ -74,28 +105,32 @@ go run ./examples/configcenter -addr http://127.0.0.1:8001 -key config/demo
 
 ```text
 cmd/raftkv/          节点入口：配置、RPC、HTTP、优雅退出
-internal/api/        HTTP API、Web 控制台静态资源（go:embed）
+cmd/raftkvctl/       命令行客户端
+client/              HTTP 客户端：重试、Leader 重定向、去重头
+internal/api/        HTTP API、Web 控制台静态资源（go:embed）、/metrics
 internal/kv/         KV 状态机、会话去重、请求等待
 internal/raft/       选举、日志复制、提交、WAL、快照
 internal/transport/  RPC 消息、内存网络、net/rpc 传输
 internal/testcluster/ N 节点测试集群脚手架
 configs/             本地 3 节点配置
+configs5/            本地 5 节点配置
 deploy/              Dockerfile、Compose、容器内配置
 examples/            配置中心示例
 test/                集成、混沌、线性一致性、性能测试
 scripts/             启停、重置、演示、性能基线脚本
-docs/                规划书、进度计划、测试报告、周报等
+docs/                规划书、设计、测试报告、手册、周报等
 ```
 
 ## 常用命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `make build` | 构建 `bin/raftkv` |
+| `make build` | 构建 `bin/raftkv` 与 `bin/raftkvctl` |
 | `make test` | 运行全部测试 |
 | `make race` | 开启 race detector 运行测试 |
 | `make fmt` / `make vet` | 格式化 / 静态检查 |
 | `make start` / `make stop` | 启动 / 停止本地 3 节点集群 |
+| `make start5` | 启动本地 5 节点集群（configs5） |
 | `make reset` | 停止并清理 `data/` |
 | `make up` / `make down` | Docker Compose 启动 / 停止 |
 | `make docker-reset` | 停止并删除 Docker 数据卷 |
