@@ -1,0 +1,17 @@
+# 构建产物
+bin/
+
+# 运行时数据（日志、WAL、快照、pid）
+data/
+
+# 测试与覆盖率
+*.test
+coverage.out
+
+# 日志
+*.log
+
+# 编辑器与系统文件
+.DS_Store
+.idea/
+.vscode/
