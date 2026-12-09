@@ -1,6 +1,7 @@
-// Package raft implements the Raft consensus core. This file covers W2:
-// leader election, heartbeats, term/vote persistence and the state transitions
-// around them. Log replication lands in W3.
+// Package raft implements the Raft consensus core. W2 covers leader election,
+// heartbeats and term/vote persistence; W3 adds log replication, commit
+// advancement and the apply channel. Log persistence and snapshots land in
+// W4/W5.
 package raft
 
 import (
@@ -13,6 +14,8 @@ import (
 
 	"raftkv/internal/transport"
 )
+
+const maxEntriesPerAppend = 64
 
 // Role is the current Raft role of a node.
 type Role int
@@ -34,6 +37,19 @@ func (r Role) String() string {
 	default:
 		return "unknown"
 	}
+}
+
+// NotLeaderError is returned by Propose on a non-leader node. LeaderID is the
+// last known leader, which the KV layer can return to clients as a hint.
+type NotLeaderError struct {
+	LeaderID string
+}
+
+func (e *NotLeaderError) Error() string {
+	if e.LeaderID == "" {
+		return "raft: not leader"
+	}
+	return fmt.Sprintf("raft: not leader (leader=%s)", e.LeaderID)
 }
 
 // Options configures a Node.
@@ -58,6 +74,7 @@ type Status struct {
 	Term         int
 	LeaderID     string
 	CommitIndex  int
+	LastApplied  int
 	LastLogIndex int
 	LastLogTerm  int
 }
@@ -77,9 +94,7 @@ type Node struct {
 	leaderID    string
 	commitIndex int
 	lastApplied int
-
-	// log is empty in W2. W3 replaces it with the replicated log.
-	log []transport.LogEntry
+	log         Log
 
 	electionMin       time.Duration
 	electionMax       time.Duration
@@ -88,6 +103,14 @@ type Node struct {
 
 	electionDeadline time.Time
 	votesGranted     int
+
+	nextIndex   map[string]int
+	matchIndex  map[string]int
+	replicating map[string]bool
+
+	applyCh     chan transport.LogEntry
+	applyNotify chan struct{}
+	replicateCh chan struct{}
 
 	started  bool
 	stopOnce sync.Once
@@ -155,12 +178,18 @@ func NewNode(opts Options) (*Node, error) {
 		electionMax:       electMax,
 		heartbeatInterval: heartbeat,
 		rng:               rand.New(rand.NewSource(seed)),
+		nextIndex:         make(map[string]int, len(opts.Peers)),
+		matchIndex:        make(map[string]int, len(opts.Peers)),
+		replicating:       make(map[string]bool, len(opts.Peers)),
+		applyCh:           make(chan transport.LogEntry, 256),
+		applyNotify:       make(chan struct{}, 1),
+		replicateCh:       make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
 		resetCh:           make(chan struct{}, 1),
 	}, nil
 }
 
-// Start launches the election and heartbeat loops.
+// Start launches the election, replication and apply loops.
 func (n *Node) Start() {
 	n.mu.Lock()
 	if n.started {
@@ -172,9 +201,10 @@ func (n *Node) Start() {
 	n.mu.Unlock()
 	n.signalReset()
 
-	n.wg.Add(2)
+	n.wg.Add(3)
 	go n.electionLoop()
-	go n.heartbeatLoop()
+	go n.replicationLoop()
+	go n.applyLoop()
 }
 
 // Shutdown stops all background loops. It is safe to call more than once.
@@ -183,20 +213,47 @@ func (n *Node) Shutdown() {
 	n.wg.Wait()
 }
 
+// ApplyCh yields committed entries in index order. Consumers must keep reading;
+// a full buffer backpressures the apply loop.
+func (n *Node) ApplyCh() <-chan transport.LogEntry { return n.applyCh }
+
 // Status returns a consistent snapshot of the node state.
 func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	lastTerm, lastIndex := n.lastLogTermIndexLocked()
 	return Status{
 		ID:           n.id,
 		Role:         n.role.String(),
 		Term:         n.currentTerm,
 		LeaderID:     n.leaderID,
 		CommitIndex:  n.commitIndex,
-		LastLogIndex: lastIndex,
-		LastLogTerm:  lastTerm,
+		LastApplied:  n.lastApplied,
+		LastLogIndex: n.log.LastIndex(),
+		LastLogTerm:  n.log.LastTerm(),
 	}
+}
+
+// Propose appends a command to the leader's log. It returns once the entry is
+// appended, not once committed; callers wait on ApplyCh for the result.
+func (n *Node) Propose(command []byte) (index, term int, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.role != Leader {
+		return 0, 0, &NotLeaderError{LeaderID: n.leaderID}
+	}
+
+	index = n.log.LastIndex() + 1
+	term = n.currentTerm
+	entry := transport.LogEntry{
+		Term:    term,
+		Index:   index,
+		Command: append([]byte(nil), command...),
+	}
+	n.log.Append(entry)
+	n.advanceCommitLocked()
+	n.kickReplication()
+	return index, term, nil
 }
 
 // RequestVote handles a vote request. It persists a granted vote before replying.
@@ -234,7 +291,8 @@ func (n *Node) RequestVote(args transport.RequestVoteArgs) transport.RequestVote
 	return transport.RequestVoteReply{Term: n.currentTerm, VoteGranted: true}
 }
 
-// AppendEntries handles heartbeats (and, from W3, log replication).
+// AppendEntries handles heartbeats and log replication. Any valid leader RPC
+// resets the election timer, even if the consistency check fails.
 func (n *Node) AppendEntries(args transport.AppendEntriesArgs) transport.AppendEntriesReply {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -246,17 +304,70 @@ func (n *Node) AppendEntries(args transport.AppendEntriesArgs) transport.AppendE
 		n.stepDownLocked(args.Term, args.LeaderID)
 	}
 
-	// A valid leader exists for this term; candidates and leaders step down.
 	n.role = Follower
 	n.leaderID = args.LeaderID
 	n.votesGranted = 0
 	n.resetElectionDeadlineLocked()
 	n.signalReset()
 
-	// W2 has no log entries yet, so an empty AppendEntries always succeeds.
-	if len(args.Entries) != 0 {
-		n.logger.Warn("AppendEntries with entries before log replication is implemented", "entries", len(args.Entries))
+	// Consistency check on the entry preceding the new entries.
+	if args.PrevLogIndex > n.log.LastIndex() {
+		return transport.AppendEntriesReply{
+			Term:          n.currentTerm,
+			Success:       false,
+			ConflictIndex: n.log.LastIndex() + 1,
+		}
 	}
+	if args.PrevLogIndex >= n.log.BaseIndex() {
+		if got := n.log.Term(args.PrevLogIndex); got != args.PrevLogTerm {
+			return transport.AppendEntriesReply{
+				Term:          n.currentTerm,
+				Success:       false,
+				ConflictTerm:  got,
+				ConflictIndex: n.log.FirstIndexForTerm(got),
+			}
+		}
+	}
+	// If PrevLogIndex < BaseIndex the prefix is covered by a snapshot; accept.
+
+	for _, entry := range args.Entries {
+		if entry.Index <= n.log.BaseIndex() {
+			continue
+		}
+		if entry.Index <= n.log.LastIndex() {
+			if n.log.Term(entry.Index) == entry.Term {
+				continue
+			}
+			// Never truncate committed entries; a conflicting committed entry
+			// would indicate a Raft safety violation.
+			if entry.Index <= n.commitIndex {
+				n.logger.Error("refusing to truncate committed entry",
+					"index", entry.Index, "commitIndex", n.commitIndex)
+				return transport.AppendEntriesReply{Term: n.currentTerm, Success: false}
+			}
+			n.log.TruncateFrom(entry.Index)
+		}
+		if entry.Index != n.log.LastIndex()+1 {
+			// Entries must be contiguous; stop at the first gap.
+			break
+		}
+		n.log.Append(entry)
+	}
+
+	if args.LeaderCommit > n.commitIndex {
+		lastNew := args.PrevLogIndex + len(args.Entries)
+		if lastNew > n.log.LastIndex() {
+			lastNew = n.log.LastIndex()
+		}
+		if args.LeaderCommit < lastNew {
+			lastNew = args.LeaderCommit
+		}
+		if lastNew > n.commitIndex {
+			n.commitIndex = lastNew
+			n.signalApply()
+		}
+	}
+
 	return transport.AppendEntriesReply{Term: n.currentTerm, Success: true}
 }
 
@@ -324,7 +435,7 @@ func (n *Node) electionLoop() {
 	}
 }
 
-func (n *Node) heartbeatLoop() {
+func (n *Node) replicationLoop() {
 	defer n.wg.Done()
 
 	ticker := time.NewTicker(n.heartbeatInterval)
@@ -335,8 +446,48 @@ func (n *Node) heartbeatLoop() {
 		case <-n.stopCh:
 			return
 		case <-ticker.C:
-			n.broadcastHeartbeat()
+			n.startReplication()
+		case <-n.replicateCh:
+			n.startReplication()
 		}
+	}
+}
+
+func (n *Node) applyLoop() {
+	defer n.wg.Done()
+
+	for {
+		n.mu.Lock()
+		next := n.lastApplied + 1
+		if next > n.commitIndex {
+			n.mu.Unlock()
+			select {
+			case <-n.stopCh:
+				return
+			case <-n.applyNotify:
+			}
+			continue
+		}
+		entry, ok := n.log.Entry(next)
+		if !ok {
+			// Compacted away by a snapshot; W5 will deliver state directly.
+			n.lastApplied = next
+			n.mu.Unlock()
+			continue
+		}
+		n.mu.Unlock()
+
+		select {
+		case n.applyCh <- entry:
+		case <-n.stopCh:
+			return
+		}
+
+		n.mu.Lock()
+		if n.lastApplied < entry.Index {
+			n.lastApplied = entry.Index
+		}
+		n.mu.Unlock()
 	}
 }
 
@@ -358,8 +509,6 @@ func (n *Node) startElection() {
 	term := n.currentTerm
 	lastTerm, lastIndex := n.lastLogTermIndexLocked()
 	if err := n.persistLocked(); err != nil {
-		// The election can continue, but a grant will not be durable. Tests
-		// use a working storage; log loudly so a real failure is visible.
 		n.logger.Error("persist candidacy before requesting votes", "term", term, "err", err)
 	}
 	peers := n.otherPeersLocked()
@@ -412,35 +561,127 @@ func (n *Node) requestVote(peer string, term int, args transport.RequestVoteArgs
 	}
 }
 
-func (n *Node) broadcastHeartbeat() {
+// startReplication kicks one replication goroutine per peer that is not
+// already replicating. Each goroutine sends until the peer catches up.
+func (n *Node) startReplication() {
 	n.mu.Lock()
 	if n.role != Leader {
 		n.mu.Unlock()
 		return
 	}
-	term := n.currentTerm
-	leaderID := n.id
-	commit := n.commitIndex
+
 	peers := n.otherPeersLocked()
+	toStart := make([]string, 0, len(peers))
+	for _, peer := range peers {
+		if n.replicating[peer] {
+			continue
+		}
+		n.replicating[peer] = true
+		toStart = append(toStart, peer)
+	}
 	n.mu.Unlock()
 
-	for _, peer := range peers {
-		go func(peer string) {
-			args := transport.AppendEntriesArgs{
-				Term:         term,
-				LeaderID:     leaderID,
-				LeaderCommit: commit,
+	for _, peer := range toStart {
+		go n.replicateToPeer(peer)
+	}
+}
+
+func (n *Node) replicateToPeer(peer string) {
+	defer func() {
+		n.mu.Lock()
+		n.replicating[peer] = false
+		n.mu.Unlock()
+	}()
+
+	for {
+		n.mu.Lock()
+		if n.role != Leader {
+			n.mu.Unlock()
+			return
+		}
+
+		term := n.currentTerm
+		next := n.nextIndex[peer]
+		if next < n.log.BaseIndex()+1 {
+			next = n.log.BaseIndex() + 1
+		}
+		if next > n.log.LastIndex()+1 {
+			next = n.log.LastIndex() + 1
+		}
+		prevIndex := next - 1
+		prevTerm := n.log.Term(prevIndex)
+		entries := n.log.Slice(next, n.log.LastIndex()+1)
+		if len(entries) > maxEntriesPerAppend {
+			entries = entries[:maxEntriesPerAppend]
+		}
+		leaderCommit := n.commitIndex
+		n.mu.Unlock()
+
+		args := transport.AppendEntriesArgs{
+			Term:         term,
+			LeaderID:     n.id,
+			PrevLogIndex: prevIndex,
+			PrevLogTerm:  prevTerm,
+			Entries:      entries,
+			LeaderCommit: leaderCommit,
+		}
+		reply, err := n.transport.AppendEntries(peer, args)
+		if err != nil {
+			return
+		}
+
+		n.mu.Lock()
+		if reply.Term > n.currentTerm {
+			n.stepDownLocked(reply.Term, "")
+			n.mu.Unlock()
+			return
+		}
+		if n.role != Leader || n.currentTerm != term {
+			n.mu.Unlock()
+			return
+		}
+
+		if reply.Success {
+			match := prevIndex + len(entries)
+			if match > n.matchIndex[peer] {
+				n.matchIndex[peer] = match
 			}
-			reply, err := n.transport.AppendEntries(peer, args)
-			if err != nil {
-				return
+			n.nextIndex[peer] = match + 1
+			n.advanceCommitLocked()
+
+			more := n.nextIndex[peer] <= n.log.LastIndex()
+			n.mu.Unlock()
+			if more {
+				continue
 			}
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			if reply.Term > n.currentTerm {
-				n.stepDownLocked(reply.Term, "")
+			return
+		}
+
+		// Backtrack: prefer the leader's last index for the follower's
+		// conflicting term; otherwise jump to the follower's conflict index.
+		newNext := 0
+		if reply.ConflictTerm > 0 {
+			if idx := n.log.LastIndexForTerm(reply.ConflictTerm); idx > 0 {
+				newNext = idx + 1
 			}
-		}(peer)
+		}
+		if newNext == 0 {
+			newNext = reply.ConflictIndex
+		}
+		if newNext < 1 {
+			newNext = 1
+		}
+		if max := n.log.LastIndex() + 1; newNext > max {
+			newNext = max
+		}
+
+		if newNext == n.nextIndex[peer] {
+			// No progress; retry on the next heartbeat instead of spinning.
+			n.mu.Unlock()
+			return
+		}
+		n.nextIndex[peer] = newNext
+		n.mu.Unlock()
 	}
 }
 
@@ -451,8 +692,59 @@ func (n *Node) becomeLeaderLocked() {
 	n.role = Leader
 	n.leaderID = n.id
 	n.votesGranted = 0
-	n.logger.Info("became leader", "term", n.currentTerm)
-	n.signalReset()
+
+	last := n.log.LastIndex()
+	for _, peer := range n.otherPeersLocked() {
+		n.nextIndex[peer] = last + 1
+		n.matchIndex[peer] = 0
+	}
+
+	// A no-op entry in the new term lets the leader commit entries from
+	// previous terms as soon as it reaches a majority.
+	n.log.Append(transport.LogEntry{Term: n.currentTerm, Index: last + 1})
+	n.advanceCommitLocked()
+
+	n.logger.Info("became leader", "term", n.currentTerm, "lastLogIndex", n.log.LastIndex())
+	n.kickReplication()
+}
+
+// advanceCommitLocked commits the highest current-term entry replicated on a
+// majority, then implicitly all earlier entries.
+func (n *Node) advanceCommitLocked() {
+	if n.role != Leader {
+		return
+	}
+
+	for idx := n.log.LastIndex(); idx > n.commitIndex; idx-- {
+		if n.log.Term(idx) != n.currentTerm {
+			continue
+		}
+		count := 1 // self
+		for _, peer := range n.otherPeersLocked() {
+			if n.matchIndex[peer] >= idx {
+				count++
+			}
+		}
+		if count >= n.majorityLocked() {
+			n.commitIndex = idx
+			n.signalApply()
+			return
+		}
+	}
+}
+
+func (n *Node) kickReplication() {
+	select {
+	case n.replicateCh <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) signalApply() {
+	select {
+	case n.applyNotify <- struct{}{}:
+	default:
+	}
 }
 
 // stepDownLocked moves the node to Follower. If term is higher, it adopts the
@@ -520,11 +812,7 @@ func (n *Node) otherPeersLocked() []string {
 }
 
 func (n *Node) lastLogTermIndexLocked() (lastTerm, lastIndex int) {
-	if len(n.log) == 0 {
-		return 0, 0
-	}
-	last := n.log[len(n.log)-1]
-	return last.Term, last.Index
+	return n.log.LastTerm(), n.log.LastIndex()
 }
 
 func contains(values []string, target string) bool {

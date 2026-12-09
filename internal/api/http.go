@@ -65,6 +65,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"role":         st.Role,
 		"term":         st.Term,
 		"commitIndex":  st.CommitIndex,
+		"lastApplied":  st.LastApplied,
 		"lastLogIndex": st.LastLogIndex,
 		"lastLogTerm":  st.LastLogTerm,
 		"leader":       st.LeaderID,

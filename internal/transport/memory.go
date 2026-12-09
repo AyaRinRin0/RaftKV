@@ -7,18 +7,26 @@ import (
 )
 
 // Network is an in-memory, synchronous transport used by tests. It supports a
-// configurable drop rate and a fixed seed so failures are reproducible.
+// configurable drop rate, directional link blocking and a fixed seed so
+// failures are reproducible.
 type Network struct {
 	mu       sync.RWMutex
 	handlers map[string]Handler
+	blocked  map[link]bool
 	dropRate float64
 	rng      *rand.Rand
+}
+
+type link struct {
+	from string
+	to   string
 }
 
 // NewNetwork creates an in-memory network with the given random seed.
 func NewNetwork(seed int64) *Network {
 	return &Network{
 		handlers: make(map[string]Handler),
+		blocked:  make(map[link]bool),
 		rng:      rand.New(rand.NewSource(seed)),
 	}
 }
@@ -50,6 +58,33 @@ func (n *Network) SetDropRate(p float64) {
 	n.dropRate = p
 }
 
+// Block drops messages sent from one node to another, simulating a one-way
+// partition. Block both directions for a full partition.
+func (n *Network) Block(from, to string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.blocked[link{from: from, to: to}] = true
+}
+
+// Unblock restores a blocked link.
+func (n *Network) Unblock(from, to string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.blocked, link{from: from, to: to})
+}
+
+// BlockBoth blocks traffic in both directions between a and b.
+func (n *Network) BlockBoth(a, b string) {
+	n.Block(a, b)
+	n.Block(b, a)
+}
+
+// UnblockBoth restores both directions between a and b.
+func (n *Network) UnblockBoth(a, b string) {
+	n.Unblock(a, b)
+	n.Unblock(b, a)
+}
+
 // Client returns a Transport that sends as the given node.
 func (n *Network) Client(from string) Transport {
 	return &client{net: n, from: from}
@@ -68,6 +103,9 @@ func (c *client) handlerFor(peerID string) (Handler, error) {
 	h, ok := n.handlers[peerID]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrPeerNotFound, peerID)
+	}
+	if n.blocked[link{from: c.from, to: peerID}] {
+		return nil, fmt.Errorf("%w: %s -> %s (link blocked)", ErrMessageDropped, c.from, peerID)
 	}
 	if n.dropRate > 0 && n.rng.Float64() < n.dropRate {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrMessageDropped, c.from, peerID)

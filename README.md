@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-2026-12-09：W1 骨架与 W2 Leader 选举已完成。节点配置、net/rpc 传输、测试集群、随机超时选举、心跳、任期/投票持久化均已实现；3 节点集群可自动选举，`kill -9` Leader 后约 1 秒完成切换，重启节点可重新加入。日志复制（W3）与 KV API 尚未实现。
+2026-12-09：W1 骨架、W2 Leader 选举与 W3 日志复制已完成。节点配置、net/rpc 传输、测试集群、随机超时选举、心跳、任期/投票持久化、AppendEntries、nextIndex/matchIndex 复制、冲突回退、commitIndex 推进、新 Leader no-op 与 Apply 通道均已实现。3 节点集群可自动选举，日志可复制到多数派并提交；`kill -9` Leader 后新 Leader 能继承日志并提交当前任期的 no-op。日志持久化（W4）与 KV API 尚未实现。
 
 进度与里程碑见 [项目进度计划](docs/项目进度计划.md)，需求与设计见 [项目规划书](docs/项目规划书.md)。
 

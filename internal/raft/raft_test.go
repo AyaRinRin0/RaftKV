@@ -177,10 +177,17 @@ func TestMinorityCannotElectLeader(t *testing.T) {
 	}
 }
 
+func setLog(node *Node, entries ...transport.LogEntry) {
+	node.log = Log{}
+	for _, entry := range entries {
+		node.log.Append(entry)
+	}
+}
+
 func TestRequestVoteRules(t *testing.T) {
 	node := newStandaloneNode(t, "n1", []string{"n1", "n2", "n3"})
 	node.currentTerm = 5
-	node.log = []transport.LogEntry{{Term: 3, Index: 1}}
+	setLog(node, transport.LogEntry{Term: 3, Index: 1})
 
 	tests := []struct {
 		name         string
@@ -253,10 +260,10 @@ func TestRequestVoteRules(t *testing.T) {
 func TestRequestVoteRejectsShorterLogWithSameTerm(t *testing.T) {
 	node := newStandaloneNode(t, "n1", []string{"n1", "n2", "n3"})
 	node.currentTerm = 5
-	node.log = []transport.LogEntry{
-		{Term: 2, Index: 1},
-		{Term: 3, Index: 2},
-	}
+	setLog(node,
+		transport.LogEntry{Term: 2, Index: 1},
+		transport.LogEntry{Term: 3, Index: 2},
+	)
 
 	reply := node.RequestVote(transport.RequestVoteArgs{
 		Term:         6,
