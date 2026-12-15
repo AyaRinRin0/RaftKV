@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-2026-12-09：W1–W8 已完成，并补充工程增强。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，写请求经 Raft 日志提交，单键读通过 ReadIndex 确认多数派后本地读取，不写日志；支持 `clientId + requestId` 会话去重和 Leader 重定向提示。测试覆盖 3/5 节点、故障切换、网络分区、丢包/延迟、随机杀节点、全集群重启、5000 次操作线性一致性检查与性能基线。W8 提供 Docker Compose、Web 控制台、配置中心示例；扩展包括可配置快照阈值、`raftkvctl` 命令行客户端、`/metrics` 观测端点与 5 节点本地部署。
+2026-12-15：W1–W8 已完成，并补充工程增强。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，写请求经 Raft 日志提交，单键读通过 ReadIndex 确认多数派后本地读取，不写日志；支持 `clientId + requestId` 会话去重和 Leader 重定向提示。测试覆盖 3/5 节点、故障切换、网络分区、丢包/延迟、随机杀节点、全集群重启、5000 次操作线性一致性检查与性能基线。W8 提供 Docker Compose、Web 控制台、配置驱动 HTTP 示例；扩展包括可配置快照阈值、`raftkvctl` 命令行客户端、`/metrics` 观测端点与 5 节点本地部署。
 
 测试与验收结果见 [测试报告](docs/测试报告.md)，问题定位见 [问题解决记录](docs/问题解决记录.md)，进度与里程碑见 [项目进度计划](docs/项目进度计划.md)。
 
@@ -93,13 +93,15 @@ curl http://127.0.0.1:8001/metrics
 3. 在“数据管理”写入 key `course`，value `software engineering`，点击读取确认。
 4. 打开另一个节点的控制台（如 <http://127.0.0.1:8002/>），点击“终止当前 Leader”。
 5. 等待约 2 秒刷新状态，确认出现新 Leader，key 仍然存在。
-6. 可选：启动配置中心示例，修改 `config/demo` 观察热更新：
+6. 可选：启动配置驱动的示例服务，修改 `config/demo` 观察服务响应变化：
 
 ```bash
-go run ./examples/configcenter -addr http://127.0.0.1:8001 -key config/demo
+make build
+./bin/configcenter -key config/demo &
+curl http://127.0.0.1:8080/hello
 ```
 
-示例会自动跟随 `leaderAddr` 重试；在控制台写入 `config/demo` 后，示例日志会打印新值。
+在控制台写入 `config/demo = v1`，再改为 `v2`，再次 curl 会看到 `message` 变化；此时终止 Leader，服务仍能返回最后一次读到的配置，且在选举新 Leader 后自动恢复读取。示例支持逗号分隔的多个种子地址，`-once` 可只读一次退出。
 
 ## 目录结构
 
@@ -115,7 +117,7 @@ internal/testcluster/ N 节点测试集群脚手架
 configs/             本地 3 节点配置
 configs5/            本地 5 节点配置
 deploy/              Dockerfile、Compose、容器内配置
-examples/            配置中心示例
+examples/            配置驱动 HTTP 示例
 test/                集成、混沌、线性一致性、性能测试
 scripts/             启停、重置、演示、性能基线脚本
 docs/                规划书、设计、测试报告、手册、周报等
@@ -125,7 +127,7 @@ docs/                规划书、设计、测试报告、手册、周报等
 
 | 命令 | 说明 |
 | --- | --- |
-| `make build` | 构建 `bin/raftkv` 与 `bin/raftkvctl` |
+| `make build` | 构建 `bin/raftkv`、`bin/raftkvctl`、`bin/configcenter` |
 | `make test` | 运行全部测试 |
 | `make race` | 开启 race detector 运行测试 |
 | `make fmt` / `make vet` | 格式化 / 静态检查 |

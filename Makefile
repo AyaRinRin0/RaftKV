@@ -8,6 +8,7 @@ COMPOSE_FILE := deploy/docker-compose.yml
 build:
 	$(GO) build -o $(BIN) ./cmd/raftkv
 	$(GO) build -o bin/raftkvctl ./cmd/raftkvctl
+	$(GO) build -o bin/configcenter ./examples/configcenter
 
 test:
 	$(GO) test ./...
