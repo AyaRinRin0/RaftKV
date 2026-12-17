@@ -1,9 +1,13 @@
 GO ?= go
 BIN := bin/raftkv
-COMPOSE ?= docker compose
 COMPOSE_FILE := deploy/docker-compose.yml
 
-.PHONY: build test race fmt vet run clean start start5 stop reset up down docker-reset demo
+# Prefer Compose if available; otherwise the docker run fallback scripts are used.
+ifeq ($(origin COMPOSE), undefined)
+COMPOSE := $(shell if docker compose version >/dev/null 2>&1; then echo "docker compose"; elif command -v docker-compose >/dev/null 2>&1; then echo "docker-compose"; fi)
+endif
+
+.PHONY: build test race fmt vet run clean start start5 stop reset up down docker-reset demo demo-snapshot
 
 build:
 	$(GO) build -o $(BIN) ./cmd/raftkv
@@ -37,6 +41,16 @@ stop:
 reset:
 	./scripts/reset.sh
 
+ifeq ($(strip $(COMPOSE)),)
+up:
+	./scripts/docker_up.sh
+
+down:
+	./scripts/docker_down.sh
+
+docker-reset:
+	./scripts/docker_reset.sh
+else
 up:
 	$(COMPOSE) -f $(COMPOSE_FILE) up -d --build
 
@@ -45,9 +59,13 @@ down:
 
 docker-reset:
 	$(COMPOSE) -f $(COMPOSE_FILE) down -v
+endif
 
 demo:
 	./scripts/demo.sh
+
+demo-snapshot:
+	./scripts/demo_snapshot.sh
 
 clean:
 	rm -rf bin data

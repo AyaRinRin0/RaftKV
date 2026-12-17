@@ -6,8 +6,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "未找到 docker，请先安装 Docker 与 Compose 插件。" >&2
+  echo "未找到 docker，请先安装 Docker 或改用 make start 本地模式。" >&2
   exit 1
+fi
+
+if docker compose version >/dev/null 2>&1; then
+  RESTART_CMD="docker compose -f deploy/docker-compose.yml start n2"
+elif command -v docker-compose >/dev/null 2>&1; then
+  RESTART_CMD="docker-compose -f deploy/docker-compose.yml start n2"
+else
+  RESTART_CMD="docker start raftkv-n2"
 fi
 
 make up
@@ -28,11 +36,11 @@ for port in 8001 8002 8003; do
   echo
 done
 
-cat <<'EOF'
+cat <<EOF
 
 控制台：http://127.0.0.1:8001/
 建议从 Follower 页面点击“终止当前 Leader”观察自动切换。
-重新启动被终止的节点：docker compose -f deploy/docker-compose.yml start n2
+重新启动被终止的节点：${RESTART_CMD}
 停止集群：make down
 清理数据：make docker-reset
 EOF

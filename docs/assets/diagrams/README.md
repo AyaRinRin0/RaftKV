@@ -16,4 +16,4 @@ plantuml -tpng *.puml
 plantuml -tsvg *.puml
 ```
 
-当前环境未安装 PlantUML/Java；导出图片安排在 W9 文档打包阶段。提交时同时保留 `.puml` 源文件与 PNG/SVG。
+提交时同时保留 `.puml` 源文件与导出的 PNG/SVG。

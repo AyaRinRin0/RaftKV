@@ -17,6 +17,8 @@ echo
 
 cat <<'EOF'
 
-KV API 将在 I3（12/18 前后）接入；当前骨架只提供 /healthz 与 /status。
+控制台：http://127.0.0.1:8001/
+CLI：./bin/raftkvctl -addr http://127.0.0.1:8001 status
+配置驱动示例：./bin/configcenter -key config/demo
 停止集群：./scripts/stop_cluster.sh
 EOF

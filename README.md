@@ -2,15 +2,9 @@
 
 基于 Raft 共识协议的分布式 Key-Value 存储原型。软件工程课程项目实践，个人项目。
 
-## 当前状态
-
-2026-12-15：W1–W8 已完成，并补充工程增强。Raft 侧具备选举、日志复制、WAL 持久化、快照与 InstallSnapshot；KV 侧提供 `PUT/GET/DELETE` 与列表接口，写请求经 Raft 日志提交，单键读通过 ReadIndex 确认多数派后本地读取，不写日志；支持 `clientId + requestId` 会话去重和 Leader 重定向提示。测试覆盖 3/5 节点、故障切换、网络分区、丢包/延迟、随机杀节点、全集群重启、5000 次操作线性一致性检查与性能基线。W8 提供 Docker Compose、Web 控制台、配置驱动 HTTP 示例；扩展包括可配置快照阈值、`raftkvctl` 命令行客户端、`/metrics` 观测端点与 5 节点本地部署。
-
-测试与验收结果见 [测试报告](docs/测试报告.md)，问题定位见 [问题解决记录](docs/问题解决记录.md)，进度与里程碑见 [项目进度计划](docs/项目进度计划.md)。
-
 ## Docker 一键部署（推荐演示）
 
-要求：Docker 与 Compose 插件（`docker compose`）。
+要求：Docker。检测到 `docker compose`（或 `docker-compose`）时使用 Compose；没有 Compose 插件时 `make up` 自动回退到等价的 `docker run` 脚本，无需额外插件。
 
 ```bash
 make up            # 构建镜像并启动 n1～n3，映射 127.0.0.1:8001～8003
@@ -21,10 +15,10 @@ make docker-reset  # 停止并删除数据卷
 
 - 控制台可打开任意节点；写请求遇到非 Leader 会自动重定向。
 - 从 Follower 页面点击“终止当前 Leader”，观察 2 秒内自动切换、数据不丢。
-- 重新启动被终止的节点：`docker compose -f deploy/docker-compose.yml start n2`。
-- 演示模式才启用 `/admin/*`，Compose 只绑定 `127.0.0.1`，不要暴露到公网。
+- 重新启动被终止的节点：Compose 用 `docker compose -f deploy/docker-compose.yml start n2`；fallback 用 `docker start raftkv-n2`。
+- 演示模式才启用 `/admin/*`，容器只绑定 `127.0.0.1`，不要暴露到公网。
 
-> 本机缺少 Compose 插件时，`make up` 会失败；请安装 Docker Compose 插件，或使用下面的本地多进程方式。Dockerfile 与 Compose 文件已提供，镜像构建依赖外部镜像仓库。
+> Docker Compose 三节点路径与无 Compose 的 `docker run` fallback 均已在 WSL2 实测通过（写入、读取、杀 Leader、重启、卷持久化）。若访问 Docker Hub 超时，可使用镜像站或本地基础镜像；Dockerfile 支持 `--build-arg GOPROXY=...`，默认 `https://goproxy.cn,direct`。
 
 ## 本地快速开始
 
@@ -120,7 +114,7 @@ deploy/              Dockerfile、Compose、容器内配置
 examples/            配置驱动 HTTP 示例
 test/                集成、混沌、线性一致性、性能测试
 scripts/             启停、重置、演示、性能基线脚本
-docs/                规划书、设计、测试报告、手册、周报等
+docs/                需求、设计、测试报告、手册等
 ```
 
 ## 常用命令
@@ -134,14 +128,15 @@ docs/                规划书、设计、测试报告、手册、周报等
 | `make start` / `make stop` | 启动 / 停止本地 3 节点集群 |
 | `make start5` | 启动本地 5 节点集群（configs5） |
 | `make reset` | 停止并清理 `data/` |
-| `make up` / `make down` | Docker Compose 启动 / 停止 |
+| `make up` / `make down` | Docker 启动 / 停止（Compose 优先，无插件自动回退） |
 | `make docker-reset` | 停止并删除 Docker 数据卷 |
 | `make demo` | 启动 Docker 集群并打印控制台入口 |
+| `make demo-snapshot` | 写入 110 个 key 触发快照，显示状态与 WAL/快照大小 |
 | `./scripts/bench.sh` | 运行性能基线并保存原始输出到 `docs/assets/` |
 
 ## 开发约定
 
-- 每个里程碑结束打 tag，并写当周周报。
+- 每个里程碑结束打 tag。
 - 核心状态由单一互斥锁保护，持锁期间不做网络调用。
 - 提交前运行 `make race`，race 告警按缺陷处理。
 - 提交信息使用约定式格式，例如 `feat(raft): implement leader election`。
